@@ -9,7 +9,7 @@ import logging
 from utils.flow_matching import FM_METHODS, FlowMatching, build_velocity_unet, load_velocity_model
 from utils.utils import save_checkpoint
 from torchvision.datasets import CIFAR10
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, TensorDataset
 
 
 def build_path_name(args) -> str:
@@ -44,7 +44,13 @@ def train(args):
 
     device = args.device
 
-    train_dataset = CIFAR10(root=args.data_dir, train=True, download=True, transform=transforms.ToTensor())
+    if args.reflow_pairs:
+        # k-Rectified Flow on fixed couplings (x_0, ODE_teacher(x_0)) written by generate_reflow_pairs.py.
+        pairs = torch.load(args.reflow_pairs, map_location="cpu")
+        train_dataset = TensorDataset(pairs["x1"], pairs["x0"])
+        logging.info(f"Loaded {len(train_dataset)} reflow pairs from {args.reflow_pairs}")
+    else:
+        train_dataset = CIFAR10(root=args.data_dir, train=True, download=True, transform=transforms.ToTensor())
 
     train_loader = DataLoader(
         train_dataset,
@@ -103,9 +109,13 @@ def train(args):
             images = train_data[0]
             images = images.to(device)
 
-            images = images * 2 - 1
-
             x0 = None
+            if args.reflow_pairs:
+                # Pairs are already in the model range [-1, 1].
+                x0 = train_data[1].to(device)
+            else:
+                images = images * 2 - 1
+
             if teacher is not None:
                 x0, images = flow.reflow_pairs(teacher, n=images.shape[0], steps=args.reflow_steps)
 
@@ -193,6 +203,12 @@ def launch():
     parser.add_argument("--grad_clip", type=float, default=1.0)
     parser.add_argument("--reflow_teacher", type=str, default=None, help="Teacher v_theta checkpoint for rf reflow")
     parser.add_argument("--reflow_steps", type=int, default=100, help="Teacher ODE steps used to build reflow couplings")
+    parser.add_argument(
+        "--reflow_pairs",
+        type=str,
+        default=None,
+        help="Pre-generated reflow couplings (generate_reflow_pairs.py); replaces CIFAR-10 and --reflow_teacher",
+    )
 
     parser.add_argument("--gpu_id", type=str, default="0")
 
