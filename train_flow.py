@@ -1,0 +1,206 @@
+from utils.utils import save_images, save_metrics, AverageMeter, set_seed
+import wandb
+from torchvision import transforms
+import os
+import torch
+from tqdm import tqdm
+from torch import optim
+import logging
+from utils.flow_matching import FM_METHODS, FlowMatching, build_velocity_unet, load_velocity_model
+from utils.utils import save_checkpoint
+from torchvision.datasets import CIFAR10
+from torch.utils.data import DataLoader
+
+
+def build_path_name(args) -> str:
+    return (
+        f"fm_{args.fm_method}_e_{args.epochs}_bs_{args.batch_size}_lr_{args.lr}_seed_{args.seed}"
+        f"_img_{args.image_size}_gpu_{args.gpu_id}_c_{args.channels}_si_{args.save_img}"
+    )
+
+
+def train(args):
+    set_seed(args.seed)
+
+    path_name = build_path_name(args)
+    args.save_path = os.path.join(args.save_path, path_name)
+    images_path, model_path, metrics_path = save_metrics(args.save_path)
+
+    # Create checkpoint directory
+    checkpoint_dir = os.path.join(args.save_path, "checkpoints")
+    os.makedirs(checkpoint_dir, exist_ok=True)
+
+    logging.basicConfig(
+        filename=f"{metrics_path}/training.log",
+        level=logging.INFO,
+        format="%(asctime)s - %(message)s",
+    )
+
+    logging.info(f"Starting flow matching training with parameters: {args}")
+
+    if args.use_wandb:
+        # Authenticate beforehand with `wandb login` or the WANDB_API_KEY environment variable.
+        wandb.init(project=args.project_name, name=path_name, config=vars(args))
+
+    device = args.device
+
+    train_dataset = CIFAR10(root=args.data_dir, train=True, download=True, transform=transforms.ToTensor())
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=0,
+    )
+
+    model = build_velocity_unet(
+        image_size=args.image_size,
+        num_channels=args.num_channels,
+        num_res_blocks=args.num_res_blocks,
+        input_channels=args.channels,
+        time_scale=args.time_scale,
+    ).to(device)
+    optimizer = optim.AdamW(model.parameters(), lr=args.lr)
+    flow = FlowMatching(
+        method=args.fm_method,
+        sigma=args.sigma,
+        sample_steps=args.sample_steps,
+        device=device,
+        img_size=args.image_size,
+        channels=args.channels,
+        time_sampling=args.time_sampling,
+    )
+
+    teacher = None
+    if args.fm_method == "rf" and args.reflow_teacher:
+        # k-Rectified Flow: train on couplings (x_0, ODE_teacher(x_0)) instead of independent pairs.
+        teacher = load_velocity_model(
+            args.reflow_teacher,
+            image_size=args.image_size,
+            device=device,
+            num_channels=args.num_channels,
+            num_res_blocks=args.num_res_blocks,
+            input_channels=args.channels,
+        )
+        teacher.requires_grad_(False)
+
+    start_epoch = 0
+    if args.resume:
+        checkpoint = torch.load(args.resume, map_location=device, weights_only=False)
+        model.net.load_state_dict(checkpoint["model_state"])
+        optimizer.load_state_dict(checkpoint["optimizer_state"])
+        start_epoch = int(checkpoint["epoch"]) + 1
+        if "rng_state" in checkpoint:
+            torch.set_rng_state(checkpoint["rng_state"].to("cpu"))
+        logging.info(f"Resumed from {args.resume} at epoch {start_epoch}")
+
+    for epoch in range(start_epoch, args.epochs):
+        model.train()
+        train_loss = AverageMeter()
+        data_loop_train = tqdm(enumerate(train_loader), total=len(train_loader), colour="red")
+
+        for _, train_data in data_loop_train:
+            images = train_data[0]
+            images = images.to(device)
+
+            images = images * 2 - 1
+
+            x0 = None
+            if teacher is not None:
+                x0, images = flow.reflow_pairs(teacher, n=images.shape[0], steps=args.reflow_steps)
+
+            loss = flow.loss(model, images, x0=x0)
+
+            optimizer.zero_grad()
+            loss.backward()
+            if args.grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            optimizer.step()
+
+            train_loss.update(loss.item())
+            data_loop_train.set_postfix(loss=train_loss.avg)
+
+        logging.info(f"Epoch {epoch} loss: {train_loss.avg}")
+
+        checkpoint_state = {
+            "epoch": epoch,
+            "model_state": model.net.state_dict(),
+            "optimizer_state": optimizer.state_dict(),
+            "rng_state": torch.get_rng_state(),
+            "args": vars(args),
+        }
+        latest_checkpoint = os.path.join(checkpoint_dir, "latest.pth.tar")
+        save_checkpoint(checkpoint_state, latest_checkpoint)
+
+        sampled_image_for_log = None
+        if (epoch) % args.save_img == 0:
+            sampled_images = flow.sample(model, n=1)
+            sampled_images = ((sampled_images.clamp(-1, 1) + 1) / 2)
+            sampled_grid = save_images(sampled_images, f"{images_path}/epoch_{epoch}_sampled.png")
+            sampled_image_for_log = wandb.Image(sampled_grid) if args.use_wandb else None
+
+        if args.use_wandb:
+            wandb.log(
+                {
+                    "epoch": epoch,
+                    "sampled_images": sampled_image_for_log,
+                    "train_loss": train_loss.avg,
+                }
+            )
+
+
+def launch():
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--epochs", type=int, default=1000)
+    parser.add_argument("--channels", type=int, default=3)
+    parser.add_argument("--batch_size", type=int, default=64)
+    parser.add_argument("--save_path", type=str, default="weights/")
+    parser.add_argument("--data_dir", type=str, default="./data")
+    parser.add_argument("--save_img", type=int, default=100, help="Save images every N epochs")
+    parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--project_name", type=str, default="MASTER_TESIS_FLOW")
+    parser.add_argument(
+        "--use_wandb",
+        type=lambda x: str(x).lower() in ["1", "true", "yes", "y"],
+        default=False,
+    )
+    parser.add_argument("--seed", type=int, default=2)
+    parser.add_argument(
+        "--resume",
+        type=str,
+        default=None,
+        help="Path to checkpoint file to resume training (e.g., 'latest.pth.tar')",
+    )
+    parser.add_argument("--image_size", type=int, default=32)
+    parser.add_argument("--num_channels", type=int, default=64)
+    parser.add_argument("--num_res_blocks", type=int, default=3)
+
+    # ---- Flow matching ----
+    parser.add_argument(
+        "--fm_method",
+        type=str,
+        default="cfm",
+        choices=list(FM_METHODS),
+        help="cfm: vanilla CFM, otcfm: mini-batch OT-CFM, rf: Rectified Flow",
+    )
+    parser.add_argument("--sigma", type=float, default=0.0, help="Gaussian probability-path width (ignored for rf)")
+    parser.add_argument("--time_sampling", type=str, default="uniform", choices=["uniform", "logit_normal"])
+    parser.add_argument("--time_scale", type=float, default=1000.0, help="t in [0,1] is multiplied by this before the U-Net")
+    parser.add_argument("--sample_steps", type=int, default=100, help="Euler steps used for preview samples")
+    parser.add_argument("--grad_clip", type=float, default=1.0)
+    parser.add_argument("--reflow_teacher", type=str, default=None, help="Teacher v_theta checkpoint for rf reflow")
+    parser.add_argument("--reflow_steps", type=int, default=100, help="Teacher ODE steps used to build reflow couplings")
+
+    parser.add_argument("--gpu_id", type=str, default="0")
+
+    args = parser.parse_args()
+    if str(args.device).startswith("cuda"):
+        args.device = f"cuda:{args.gpu_id}"
+    train(args)
+
+
+if __name__ == "__main__":
+    launch()

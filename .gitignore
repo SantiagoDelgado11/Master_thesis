@@ -216,3 +216,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Project artifacts (same as STSIVA_2026_pruebas_de_codigo)
+data/
+weights/
+wandb/
+results/

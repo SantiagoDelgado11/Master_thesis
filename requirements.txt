@@ -1,0 +1,9 @@
+torch
+torchvision
+torchmetrics
+numpy
+scipy  # exact mini-batch OT pairing for OT-CFM (alternatively: pot)
+matplotlib
+pillow
+tqdm
+wandb
