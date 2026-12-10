@@ -11,6 +11,8 @@ from utils.flow_matching import flow_dt, flow_time, predict_x0, predict_x1
 @dataclass
 class FlowStepResult:
     x_next: torch.Tensor
+    # Solver-specific clean estimate (projected for FlowerNullSpace / PnPFlow, raw x1_hat for
+    # FlowDPS). It is not comparable across solvers: the environment scores x1_hat(x_next) instead.
     x1_estimate: torch.Tensor
     info: dict[str, Any] = field(default_factory=dict)
     velocity: torch.Tensor | None = None

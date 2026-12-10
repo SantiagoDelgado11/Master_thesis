@@ -29,6 +29,7 @@ from utils.flow_matching import load_velocity_model
 from utils.ppo_utils import (
     DEFAULT_FLOW_STEPS,
     DEFAULT_FLOW_WEIGHTS,
+    DEFAULT_FLOWDPS_ZETA,
     DEFAULT_POLICY_HIDDEN_DIM,
     DEFAULT_PPO_AGENT_WEIGHTS,
     DEFAULT_PPO_ALGO,
@@ -209,8 +210,7 @@ def run_method(opt, method: str, model, operator, y, gt, device: torch.device) -
             img_size=opt.image_size,
             noise_steps=opt.flow_steps,
             channels=3,
-            cg_iters=opt.CG_iters_pnpflow,
-            noise_level_img=opt.noise_level_img,
+            noise_level_img=opt.measurement_noise_std,
             zeta=opt.pnpflow_zeta,
             lambda_=opt.pnpflow_lambda,
         )
@@ -235,9 +235,8 @@ def run_method(opt, method: str, model, operator, y, gt, device: torch.device) -
             hidden_dim=opt.policy_hidden_dim,
             flower_eta=opt.flower_eta,
             flowdps_zeta=opt.flowdps_zeta,
-            cg_iters=opt.CG_iters_pnpflow,
             pnpflow_lambda=opt.pnpflow_lambda,
-            noise_level_img=opt.noise_level_img,
+            noise_level_img=opt.measurement_noise_std,
             pnpflow_zeta=opt.pnpflow_zeta,
         )
         return diff.sample(y=y, operator=operator)
@@ -322,10 +321,16 @@ def main(opt) -> None:
     figure_indices = set(opt.figure_indices)
 
     for ratio in opt.ratios:
-        operator = SPCModel(im_size=opt.image_size, compression_ratio=ratio).to(device)
+        operator = SPCModel(
+            im_size=opt.image_size, compression_ratio=ratio, ordering=opt.hadamard_ordering
+        ).to(device)
         for idx in indices:
             gt = dataset[idx][0].unsqueeze(0).to(device) * 2 - 1
+            # Every method sees the same (optionally noisy) measurements of this image.
             y = operator.forward_pass(gt)
+            if opt.measurement_noise_std > 0.0:
+                set_seed(opt.seed + idx)
+                y = y + opt.measurement_noise_std * torch.randn_like(y)
             x_estimate = operator.transpose_pass(y)
             figure_recons = {}
             figure_metrics = {}
@@ -402,9 +407,14 @@ if __name__ == "__main__":
 
     parser.add_argument("--flow_steps", type=int, default=DEFAULT_FLOW_STEPS, help="N, with dt = 1/N")
     parser.add_argument("--flower_eta", type=float, default=1.0)
-    parser.add_argument("--flowdps_zeta", type=float, default=0.0125)
-    parser.add_argument("--CG_iters_pnpflow", type=int, default=20)
-    parser.add_argument("--noise_level_img", type=float, default=0.02)
+    parser.add_argument("--flowdps_zeta", type=float, default=DEFAULT_FLOWDPS_ZETA, help="Guidance rate (step = zeta / N)")
+    parser.add_argument("--hadamard_ordering", type=str, default="lowfreq", choices=["lowfreq", "natural"])
+    parser.add_argument(
+        "--measurement_noise_std",
+        type=float,
+        default=0.0,
+        help="Std of the Gaussian noise added to y; also the sigma_n used by the PnPFlow prox",
+    )
     parser.add_argument("--pnpflow_lambda", type=float, default=1.0)
     parser.add_argument("--pnpflow_zeta", type=float, default=0.3)
     parser.add_argument("--policy_hidden_dim", type=int, default=DEFAULT_POLICY_HIDDEN_DIM)

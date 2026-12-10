@@ -41,13 +41,15 @@ class FlowerNullSpaceSolver(BaseFlowStepSolver):
         timestep: int,
         y: torch.Tensor,
         H,
+        velocity: torch.Tensor | None = None,
     ) -> FlowStepResult:
         t = self._time(timestep)
         t_next = self._next_time(timestep)
         pseudo_inverse = getattr(H, "pseudo_inverse", H.transpose_pass)
 
         with torch.no_grad():
-            velocity = self._velocity(x_t, t)
+            if velocity is None:
+                velocity = self._velocity(x_t, t)
             x1_t = self._predict_x1(x_t, t, velocity)
             A_pseudo_inverse_y = pseudo_inverse(y)
             x1_projected = x1_t - pseudo_inverse(H.forward_pass(x1_t)) + A_pseudo_inverse_y

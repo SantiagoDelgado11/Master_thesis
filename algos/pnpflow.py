@@ -5,59 +5,29 @@ from typing import Callable
 import torch
 from tqdm import tqdm
 
-# -----------------------------------------------------------------------------
-#  Conjugate Gradient                                                          #
-# -----------------------------------------------------------------------------
 
-
-def conjugate_gradient(
-    apply_A: Callable[[torch.Tensor], torch.Tensor],
-    b: torch.Tensor,
-    x0: torch.Tensor | None = None,
-    n_iter: int = 5,
-    tol: float = 1e-7,
-) -> torch.Tensor:
-    """Early‑stopping batch CG that keeps autograd enabled for ``apply_A``."""
-
-    x = torch.zeros_like(b) if x0 is None else x0.clone()
-    r = b - apply_A(x)
-    p = r.clone()
-    rs_old = torch.sum(r * r, dim=list(range(1, r.ndim)), keepdim=True)
-
-    for _ in range(n_iter):
-        Ap = apply_A(p)
-        alpha = rs_old / (torch.sum(p * Ap, dim=list(range(1, r.ndim)), keepdim=True) + 1e-12)
-        x = x + alpha * p
-        r = r - alpha * Ap
-        rs_new = torch.sum(r * r, dim=list(range(1, r.ndim)), keepdim=True)
-        if torch.sqrt(rs_new.mean()) < tol:
-            break
-        p = r + (rs_new / rs_old) * p
-        rs_old = rs_new
-    return x
-
-
-# -----------------------------------------------------------------------------
-#  PnP-Flow Sampler                                                            #
-# -----------------------------------------------------------------------------
 class PnPFlow:
-    """Plug‑and‑Play flow-matching sampler (Flow Matching counterpart of DiffPIR).
+    """Plug-and-play flow-matching sampler (DiffPIR ported to flow matching).
 
     At each forward step t -> t + dt:
         z        = x_t + (1 - t) v_theta(x_t, t)                       (x1_hat)
-        x1_prox  = argmin_x ||y - A x||^2 + rho_t ||x - z||^2          (CG, same prox as DiffPIR)
+        x1_prox  = argmin_x ||y - A x||^2 + rho_t ||x - z||^2
+                 = z + A^T (y - A z) / (1 + rho_t)                     (closed form: A A^T = I)
         x_{t+dt} = (1 - (t+dt)) x0_mix + (t+dt) x1_prox               (re-interpolation)
+
+    rho_t = lambda * sigma_n^2 / sigma_t^2 with sigma_t = (1 - t) / t. ``noise_level_img`` is the
+    standard deviation sigma_n of the measurement noise already present in ``y`` (this sampler
+    does not add noise). With sigma_n = 0 the prox is the exact projection onto {A x = y}.
     """
 
     def __init__(
         self,
         *,
-        noise_steps: int = 1000,
-        cg_iters: int = 40,
+        noise_steps: int = 100,
         img_size: int = 32,
         channels: int = 1,
         lambda_: float = 1.0,
-        noise_level_img: float = None,
+        noise_level_img: float | None = None,
         clip_denoised: bool = False,
         device: str | torch.device = "cuda",
         zeta: float = 0.3,
@@ -67,13 +37,9 @@ class PnPFlow:
         self.dt = 1.0 / self.noise_steps
         self.zeta = float(zeta)
 
-        # ---- ρ_t schedule (σ_t = (1 - t) / t is the noise-to-signal ratio of x_t) ----
         self.noise_level_img = 0.0 if noise_level_img is None else float(noise_level_img)
-        self.sigma = max(0.001, self.noise_level_img)
         self.lambda_ = float(lambda_)
 
-        # ---- misc ----
-        self.cg_iters = cg_iters
         self.clip_denoised = clip_denoised
         self.img_size = img_size
         self.channels = channels
@@ -85,8 +51,10 @@ class PnPFlow:
         return x
 
     def rho(self, t_value: float) -> float:
+        if self.noise_level_img <= 0.0:
+            return 0.0
         sigma_t = (1.0 - t_value) / max(t_value, 1e-8)
-        return self.lambda_ * (self.sigma**2) / max(sigma_t**2, 1e-8)
+        return self.lambda_ * (self.noise_level_img**2) / max(sigma_t**2, 1e-8)
 
     def sample(
         self,
@@ -95,15 +63,7 @@ class PnPFlow:
         forward_pass: Callable[[torch.Tensor], torch.Tensor],
         transpose_pass: Callable[[torch.Tensor], torch.Tensor],
     ) -> torch.Tensor:
-
-        y = y + torch.randn_like(y) * self.noise_level_img * 2
-
-        ############################
-
-        x_shape = transpose_pass(y).shape
-        x = torch.randn(x_shape, device=self.device)
-
-        ############################
+        x = torch.randn(transpose_pass(y).shape, device=self.device)
 
         model.eval()
 
@@ -120,14 +80,8 @@ class PnPFlow:
 
             # ---- data fidelity ----
             rho_t = self.rho(t_value)
-            b = transpose_pass(y) + rho_t * z
+            x1 = z + transpose_pass(y - forward_pass(z)) / (1.0 + rho_t)
 
-            def A_fn(v):
-                return transpose_pass(forward_pass(v)) + rho_t * v
-
-            x1 = conjugate_gradient(A_fn, b, x0=z, n_iter=self.cg_iters).detach()
-
-            ################################
             if i == self.noise_steps - 1:
                 x = x1
             else:
@@ -137,12 +91,10 @@ class PnPFlow:
                     + max(0.0, self.zeta) ** 0.5 * torch.randn_like(x)
                 )
                 x = (1.0 - t_next) * x0_mix + t_next * x1
-            ############ METRICS ############
-            difference = y - forward_pass(x1)
-            norm = torch.linalg.norm(difference)
+
+            norm = torch.linalg.norm(y - forward_pass(x1))
             pbar.set_description(
                 f"Sampling - Step {i} - t: {t_value:.4f} - rho: {rho_t:.2e} - Distance: {norm.item():.4f}"
             )
-            ############ METRICS ############
 
         return x

@@ -25,6 +25,7 @@ from utils.flow_matching import load_velocity_model
 from utils.ppo_utils import (
     DEFAULT_FLOW_STEPS,
     DEFAULT_FLOW_WEIGHTS,
+    DEFAULT_FLOWDPS_ZETA,
     DEFAULT_POLICY_HIDDEN_DIM,
     DEFAULT_PPO_AGENT_WEIGHTS,
     DEFAULT_PPO_ALGO,
@@ -68,9 +69,13 @@ def main(opt):
     inverse_model = SPCModel(
         im_size=opt.image_size,
         compression_ratio=opt.sampling_ratio,
+        ordering=opt.hadamard_ordering,
     ).to(device)
 
+    # Every method sees the same (optionally noisy) measurements.
     y = inverse_model.forward_pass(GT)
+    if opt.measurement_noise_std > 0.0:
+        y = y + opt.measurement_noise_std * torch.randn_like(y)
     x_estimate = inverse_model.transpose_pass(y)
 
     action_summary = None
@@ -111,8 +116,7 @@ def main(opt):
             img_size=opt.image_size,
             noise_steps=opt.flow_steps,
             channels=3,
-            cg_iters=opt.CG_iters_pnpflow,
-            noise_level_img=opt.noise_level_img,
+            noise_level_img=opt.measurement_noise_std,
             zeta=opt.pnpflow_zeta,
             lambda_=opt.pnpflow_lambda,
         )
@@ -133,9 +137,8 @@ def main(opt):
             hidden_dim=opt.policy_hidden_dim,
             flower_eta=opt.flower_eta,
             flowdps_zeta=opt.flowdps_zeta,
-            cg_iters=opt.CG_iters_pnpflow,
             pnpflow_lambda=opt.pnpflow_lambda,
-            noise_level_img=opt.noise_level_img,
+            noise_level_img=opt.measurement_noise_std,
             pnpflow_zeta=opt.pnpflow_zeta,
         )
         reconstruction, action_summary = diff.sample(
@@ -250,6 +253,13 @@ if __name__ == "__main__":
 
     p.add_argument("--sampling_ratio", type=float, default=0.5)
     p.add_argument("--sampling_method", type=str, default="hadamard")
+    p.add_argument("--hadamard_ordering", type=str, default="lowfreq", choices=["lowfreq", "natural"])
+    p.add_argument(
+        "--measurement_noise_std",
+        type=float,
+        default=0.0,
+        help="Std of the Gaussian noise added to y; also the sigma_n used by the PnPFlow prox",
+    )
     p.add_argument(
         "--algo",
         type=str,
@@ -259,9 +269,7 @@ if __name__ == "__main__":
     p.add_argument("--flow_steps", type=int, default=DEFAULT_FLOW_STEPS, help="N, with dt = 1/N")
 
     p.add_argument("--flower_eta", type=float, default=1.0)
-    p.add_argument("--flowdps_zeta", type=float, default=0.0125)
-    p.add_argument("--CG_iters_pnpflow", type=int, default=5)
-    p.add_argument("--noise_level_img", type=float, default=0.0)
+    p.add_argument("--flowdps_zeta", type=float, default=DEFAULT_FLOWDPS_ZETA, help="Guidance rate (step = zeta / N)")
     p.add_argument("--pnpflow_lambda", type=float, default=1.0)
     p.add_argument("--pnpflow_zeta", type=float, default=0.3)
     p.add_argument("--policy_hidden_dim", type=int, default=DEFAULT_POLICY_HIDDEN_DIM)

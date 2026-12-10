@@ -3,21 +3,25 @@ from tqdm import tqdm
 
 
 class FlowDPS:
-    """Posterior sampling with a flow-matching prior (Flow Matching counterpart of DPS).
+    """Posterior sampling with a flow-matching prior (DPS ported to flow matching).
 
-    x_{t+dt} = x_t + dt * v_theta(x_t, t) - zeta * grad_{x_t} ||y - A(x1_hat)||_2^2,
+    x_{t+dt} = x_t + dt * v_theta(x_t, t) - (zeta * dt) * grad_{x_t} ||y - A(x1_hat)||_2^2,
     x1_hat   = x_t + (1 - t) * v_theta(x_t, t).
+
+    ``zeta`` is a guidance rate: the per-step size is zeta / N, so the total guidance does not
+    depend on the number of steps (same convention as solvers.flowdps_solver.FlowDPSSolver).
     """
 
     def __init__(
         self,
-        noise_steps=1000,
+        noise_steps=100,
         img_size=32,
         device="cuda",
         channels=1,
         # ------- FlowDPS ------
         clip_denoised=False,
-        zeta=0.5,
+        zeta=6.0,
+        max_step=0.45,
     ):
         self.noise_steps = noise_steps
         self.img_size = img_size
@@ -28,6 +32,7 @@ class FlowDPS:
         # ---- FlowDPS -----
         self.clip_denoised = clip_denoised
         self.zeta = zeta
+        self.step_size = min(float(zeta) * self.dt, float(max_step))
 
     def sample(self, model, y, forward_pass):
         x_start = torch.randn((1, self.channels, self.img_size, self.img_size), device=self.device).requires_grad_()
@@ -68,7 +73,7 @@ class FlowDPS:
 
     def conditioning(self, x_t, x_ode, x_1_hat, measurement, forward_pass):
         loss_grad, norm = self.grad_and_value(x_t=x_t, x_1_hat=x_1_hat, measurement=measurement, forward_pass=forward_pass)
-        x_ode = x_ode - loss_grad * self.zeta
+        x_ode = x_ode - loss_grad * self.step_size
         return x_ode, norm
 
     def grad_and_value(self, x_t, x_1_hat, measurement, forward_pass):

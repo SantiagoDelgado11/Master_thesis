@@ -103,7 +103,7 @@ def agent_lane(args, ready: dict[str, threading.Event], log_dir: Path) -> None:
         run_stage(f"ppo_{method}", [
             sys.executable, "run_training.py",
             "--weights", str(checkpoint),
-            "--num_episodes", str(args.num_episodes),
+            "--num_updates", str(args.num_updates),
             "--checkpoint_dir", str(agent_dir),
             "--gpu_id", args.gpu_id,
             "--name", f"ppo_{method}",
@@ -118,7 +118,7 @@ def main():
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--seed", type=int, default=2)
     parser.add_argument("--save_img", type=int, default=20)
-    parser.add_argument("--num_episodes", type=int, default=256)
+    parser.add_argument("--num_updates", type=int, default=100, help="PPO updates per agent")
     parser.add_argument("--reflow_num_pairs", type=int, default=50000)
     parser.add_argument("--reflow_steps", type=int, default=100)
     parser.add_argument("--weights_dir", type=str, default="weights")

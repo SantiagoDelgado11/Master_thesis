@@ -37,10 +37,11 @@ class SolverLibrary:
         timestep: int,
         y,
         Phi,
+        velocity=None,
     ) -> FlowStepResult:
         self._validate_action(action)
         solver = self._action_to_solver[action]
-        return solver.step(x_t=x_t, timestep=timestep, y=y, H=Phi)
+        return solver.step(x_t=x_t, timestep=timestep, y=y, H=Phi, velocity=velocity)
 
     def get_solver(self, action: int):
         self._validate_action(action)

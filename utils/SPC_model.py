@@ -2,7 +2,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from utils.hadamard import hadamard_matrix
+from utils.hadamard import hadamard_matrix, hadamard_row_order
 
 
 def forward_spc(x: torch.Tensor, H: torch.Tensor) -> torch.Tensor:
@@ -62,6 +62,7 @@ class SPCModel(nn.Module):
         self,
         im_size: int,
         compression_ratio: float,
+        ordering: str = "lowfreq",
     ) -> None:
         super().__init__()
 
@@ -71,8 +72,8 @@ class SPCModel(nn.Module):
         self.compression_ratio = compression_ratio
         self.m = int(self.n * compression_ratio)
 
-        H = hadamard_matrix(self.n)
-        H = H[: self.m, :] / np.sqrt(self.n)
+        order = hadamard_row_order(im_size, ordering)[: self.m]
+        H = hadamard_matrix(self.n)[order, :] / np.sqrt(self.n)
         self.register_buffer("H", torch.tensor(H, dtype=torch.float32))
 
     def forward_pass(self, x: torch.Tensor) -> torch.Tensor:

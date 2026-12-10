@@ -1,7 +1,7 @@
 import subprocess
 import sys
 
-from utils.ppo_utils import DEFAULT_FLOW_WEIGHTS
+from utils.ppo_utils import DEFAULT_FLOW_STEPS, DEFAULT_FLOW_WEIGHTS, DEFAULT_FLOWDPS_ZETA
 
 
 image_size = 32
@@ -16,18 +16,16 @@ weights = DEFAULT_FLOW_WEIGHTS  # Flow matching weights (train_flow.py)
 sampling_ratio = 0.5
 sampling_method = "hadamard"
 algo = "FlowerNullSpace"  # FlowerNullSpace | FlowDPS | PnPFlow | PPO
-flow_steps = 1000
+hadamard_ordering = "lowfreq"  # lowfreq | natural
+measurement_noise_std = 0.0
+flow_steps = DEFAULT_FLOW_STEPS
 
 
 # FlowerNullSpace parameters
 flower_eta = 1.0
 
-# FlowDPS parameters
-flowdps_zeta = 0.0125
-
-# PnPFlow parameters
-CG_iters_pnpflow = 100
-noise_level_img = 0.0
+# FlowDPS parameters (guidance rate: per-step size = zeta / flow_steps)
+flowdps_zeta = DEFAULT_FLOWDPS_ZETA
 
 
 project_name = "MASTER_TESIS_FLOW"
@@ -52,8 +50,8 @@ comando = [
     "--flow_steps", str(flow_steps),
     "--flower_eta", str(flower_eta),
     "--flowdps_zeta", str(flowdps_zeta),
-    "--CG_iters_pnpflow", str(CG_iters_pnpflow),
-    "--noise_level_img", str(noise_level_img),
+    "--hadamard_ordering", hadamard_ordering,
+    "--measurement_noise_std", str(measurement_noise_std),
     "--use_wandb", use_wandb,
     "--project_name", project_name,
     "--name", name,

@@ -4,107 +4,83 @@ import torch
 
 
 class StateBuilder:
-    """Build bounded, deployment-safe state vectors for solver selection.
+    """Bounded state vector for solver selection (10 scalar features + one-hot previous action).
 
-    Same 13-dimensional layout as the diffusion version. The two model-dependent
-    features are expressed with flow-matching quantities:
-      * slot 5 : energy of the velocity field v_theta(x_t, t)   (was the latent energy of x_t)
-      * slot 10: normalized flow time 2t - 1, t in [0, 1]          (was the diffusion timestep)
+    Every feature is computed from the same estimator, whatever the previous action was:
+        x1_hat = x_t + (1 - t) v_theta(x_t, t)      at the current (x_t, t).
+    None of them needs the ground truth, so the same code runs at training and at inference.
     """
 
-    def __init__(self, args=None) -> None:
+    def __init__(self, args=None, action_count: int = 3) -> None:
         self.eps = float(getattr(args, "eps", 1e-8))
-        self.state_clip = float(getattr(args, "state_clip", 1.0))
-        self.log_scale = float(getattr(args, "log_scale", 6.0))
-        self.state_dim = 13
+        self.action_count = int(action_count)
+        self.state_dim = 10 + self.action_count
 
-    def _signed_log1p(self, value: torch.Tensor) -> torch.Tensor:
-        return torch.sign(value) * torch.log1p(value.abs())
-
-    def _bounded_log_feature(self, value: torch.Tensor) -> torch.Tensor:
-        scaled = self._signed_log1p(value) / self.log_scale
-        return torch.clamp(scaled, -1.0, 1.0)
-
-    def _normalize_action(self, previous_action: int, action_count: int, device: torch.device) -> torch.Tensor:
-        if action_count <= 1:
-            return torch.tensor(0.0, device=device)
-        centered = (2.0 * float(previous_action) / float(action_count - 1)) - 1.0
-        return torch.tensor(centered, dtype=torch.float32, device=device)
+    @staticmethod
+    def _log_ratio(value: torch.Tensor, lo: float = -8.0, hi: float = 0.0) -> torch.Tensor:
+        """log10(value) mapped linearly from [lo, hi] to [-1, 1]."""
+        log = torch.log10(value.clamp_min(10.0**lo))
+        return (2.0 * (log - lo) / (hi - lo) - 1.0).clamp(-1.0, 1.0)
 
     def build(
         self,
         y: torch.Tensor,
         H,
-        velocity: torch.Tensor | None,
-        x_estimate: torch.Tensor,
-        previous_estimate: torch.Tensor | None,
-        iteration: int,
-        max_iterations: int,
+        velocity: torch.Tensor,
+        x1_hat: torch.Tensor,
+        previous_x1_hat: torch.Tensor | None,
+        previous_residual_ratio: float | None,
         flow_time: float,
-        previous_action: int,
-        action_count: int,
-        previous_consistency: float,
-    ) -> torch.Tensor:
-        device = x_estimate.device
+        previous_action: int | None,
+    ) -> tuple[torch.Tensor, float]:
+        """Return (state, residual_ratio); pass residual_ratio back as ``previous_residual_ratio``."""
         eps = self.eps
+        device = x1_hat.device
 
-        residual = H.forward_pass(x_estimate) - y
-        fidelity = torch.mean(residual.square())
-        gradient = H.transpose_pass(residual)
-        grad_norm = torch.linalg.norm(gradient)
-
-        x_energy = torch.mean(x_estimate.square())
-        velocity_energy = (
-            torch.mean(velocity.square()) if velocity is not None else torch.tensor(0.0, device=device)
-        )
-        measurement_energy = torch.mean(y.square())
-        spatial_variance = torch.var(x_estimate, unbiased=False)
-
-        if previous_estimate is None:
-            convergence_ratio = torch.tensor(0.0, device=device)
-            cosine_alignment = torch.tensor(1.0, device=device)
+        # Data residual of the estimate, relative to the measurement energy.
+        residual = H.forward_pass(x1_hat) - y
+        residual_ratio = residual.square().sum() / (y.square().sum() + eps)
+        if previous_residual_ratio is None:
+            residual_trend = torch.tensor(0.0, device=device)
         else:
-            delta = x_estimate - previous_estimate
-            convergence_ratio = torch.linalg.norm(delta) / (torch.linalg.norm(x_estimate) + eps)
-            cosine_alignment = torch.nn.functional.cosine_similarity(
-                x_estimate.reshape(1, -1),
-                previous_estimate.reshape(1, -1),
-                dim=1,
-                eps=eps,
+            residual_trend = torch.tanh(
+                torch.log10((residual_ratio + 1e-12) / (previous_residual_ratio + 1e-12))
+            )
+
+        # A^T A x1_hat is the part of the estimate fixed by the data; the rest comes from the prior.
+        range_part = H.transpose_pass(H.forward_pass(x1_hat))
+        null_fraction = (x1_hat - range_part).square().sum() / (x1_hat.square().sum() + eps)
+        saturation = (x1_hat.abs() > 1.0).float().mean()
+
+        if previous_x1_hat is None:
+            change = torch.tensor(0.0, device=device)
+            cosine = torch.tensor(1.0, device=device)
+        else:
+            change = torch.linalg.norm(x1_hat - previous_x1_hat) / (torch.linalg.norm(x1_hat) + eps)
+            cosine = torch.nn.functional.cosine_similarity(
+                x1_hat.reshape(1, -1), previous_x1_hat.reshape(1, -1), dim=1, eps=eps
             ).squeeze(0)
 
-        residual_to_signal = fidelity / (measurement_energy + eps)
-        normalized_iteration = torch.tensor(
-            2.0 * float(iteration) / max(float(max_iterations), 1.0) - 1.0,
-            dtype=torch.float32,
-            device=device,
-        )
-        normalized_time = torch.tensor(
-            2.0 * float(flow_time) - 1.0,
-            dtype=torch.float32,
-            device=device,
-        )
-        previous_action_feature = self._normalize_action(previous_action, action_count, device)
-        previous_consistency_feature = self._bounded_log_feature(
-            torch.tensor(previous_consistency, dtype=torch.float32, device=device)
-        )
-
+        clipped = x1_hat.clamp(-1.0, 1.0)
         features = torch.stack(
             [
-                self._bounded_log_feature(fidelity),
-                self._bounded_log_feature(grad_norm),
-                self._bounded_log_feature(measurement_energy),
-                self._bounded_log_feature(x_energy),
-                self._bounded_log_feature(spatial_variance),
-                self._bounded_log_feature(velocity_energy),
-                torch.tanh(convergence_ratio),
-                torch.clamp(cosine_alignment, -1.0, 1.0),
-                self._bounded_log_feature(residual_to_signal),
-                torch.clamp(normalized_iteration, -1.0, 1.0),
-                torch.clamp(normalized_time, -1.0, 1.0),
-                torch.clamp(previous_action_feature, -1.0, 1.0),
-                torch.clamp(previous_consistency_feature, -1.0, 1.0),
+                self._log_ratio(residual_ratio),  # 0 data residual of x1_hat (log scale)
+                residual_trend,  # 1 residual growing (> 0) or shrinking (< 0)
+                torch.tanh(torch.log(velocity.square().mean() + eps)),  # 2 velocity energy
+                2.0 * clipped.square().mean() - 1.0,  # 3 energy of the estimate
+                (4.0 * clipped.var(unbiased=False) - 1.0).clamp(-1.0, 1.0),  # 4 contrast of the estimate
+                (2.0 * null_fraction - 1.0).clamp(-1.0, 1.0),  # 5 energy the prior had to invent
+                2.0 * torch.sqrt(saturation) - 1.0,  # 6 pixels outside [-1, 1]
+                2.0 * torch.tanh(change) - 1.0,  # 7 change with respect to the previous estimate
+                cosine.clamp(-1.0, 1.0),  # 8 alignment with the previous estimate
+                torch.tensor(2.0 * float(flow_time) - 1.0, device=device),  # 9 flow time
             ]
         ).float()
 
-        return torch.clamp(features, -self.state_clip, self.state_clip)
+        # Previous action as +-1 one-hot; all zeros at the first step (no previous action).
+        action_feature = torch.zeros(self.action_count, device=device)
+        if previous_action is not None:
+            action_feature.fill_(-1.0)
+            action_feature[int(previous_action)] = 1.0
+
+        return torch.cat([features, action_feature]), float(residual_ratio.item())

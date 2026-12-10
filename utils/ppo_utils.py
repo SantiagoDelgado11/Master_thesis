@@ -18,16 +18,19 @@ DEFAULT_FLOW_WEIGHTS = (
 DEFAULT_PPO_CHECKPOINT_DIR = "weights/ppo_flow_solver_selector"
 DEFAULT_PPO_AGENT_WEIGHTS = f"{DEFAULT_PPO_CHECKPOINT_DIR}/best_agent.pt"
 DEFAULT_PPO_ALGO = "PPO"
-DEFAULT_FLOW_STEPS = 1000
+# One agent decision per step: 100 steps keep PPO episodes short (and each one also runs the
+# fixed-solver baseline). Standalone solvers can still be run with more steps.
+DEFAULT_FLOW_STEPS = 100
 DEFAULT_POLICY_HIDDEN_DIM = 256
 
 DEFAULT_FLOWER_ETA = 1.0
-DEFAULT_FLOWDPS_ZETA = 0.0125
-DEFAULT_PNPFLOW_CG_ITERS = 5
+# Guidance *rate*: the per-step size is zeta / N, so the total guidance does not depend on N.
+# 6.0 was the best of {3, 6, 12.5, 25, 50} with N = 100, gamma = 0.5 (re-tune if those change).
+DEFAULT_FLOWDPS_ZETA = 6.0
 DEFAULT_PNPFLOW_LAMBDA = 1.0
 DEFAULT_PNPFLOW_NOISE_LEVEL = 0.0
-# zeta < 1 keeps part of the source estimate x0_hat; with zeta = 1 (and noiseless y) PnPFlow
-# collapses to FlowerNullSpace and two actions become the same solver.
+# With noiseless measurements the PnPFlow prox is the same projection FlowerNullSpace uses, so the
+# two actions differ only in how much fresh noise is injected: zeta = 0.3 here vs eta^2 = 1 there.
 DEFAULT_PNPFLOW_ZETA = 0.3
 
 SOLVER_NAMES = ["FlowerNullSpace", "FlowDPS", "PnPFlow"]
@@ -82,7 +85,6 @@ def build_solver_library(
     flow_steps: int = DEFAULT_FLOW_STEPS,
     flower_eta: float = DEFAULT_FLOWER_ETA,
     flowdps_zeta: float = DEFAULT_FLOWDPS_ZETA,
-    pnpflow_cg_iters: int = DEFAULT_PNPFLOW_CG_ITERS,
     pnpflow_lambda: float = DEFAULT_PNPFLOW_LAMBDA,
     pnpflow_noise_level_img: float = DEFAULT_PNPFLOW_NOISE_LEVEL,
     pnpflow_zeta: float = DEFAULT_PNPFLOW_ZETA,
@@ -94,7 +96,6 @@ def build_solver_library(
             img_size=image_size,
             channels=channels,
             steps=flow_steps,
-            cg_iters=pnpflow_cg_iters,
             lambda_=pnpflow_lambda,
             noise_level_img=pnpflow_noise_level_img,
             zeta=pnpflow_zeta,
