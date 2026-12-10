@@ -27,7 +27,7 @@ class PPO:
         cg_iters: int = 5,
         pnpflow_lambda: float = 1.0,
         noise_level_img: float = 0.0,
-        pnpflow_zeta: float = 1.0,
+        pnpflow_zeta: float = 0.3,
     ) -> None:
         self.device = torch.device(device)
         self.noise_steps = int(noise_steps)

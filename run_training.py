@@ -152,6 +152,9 @@ def train(args) -> None:
         device=device,
     )
 
+    if args.resume:
+        trainer.resume()
+
     data_iter = iter(dataloader)
 
     def sample_episode() -> EpisodeSample:
@@ -223,8 +226,8 @@ def parse_args():
     parser.add_argument("--num_res_blocks", type=int, default=3)
     parser.add_argument("--flow_steps", type=int, default=DEFAULT_FLOW_STEPS, help="N, with dt = 1/N")
 
-    parser.add_argument("--num_episodes", type=int, default=256)
-    parser.add_argument("--learning_rate", type=float, default=1e-4)
+    parser.add_argument("--num_episodes", type=int, default=600)
+    parser.add_argument("--learning_rate", type=float, default=3e-4)
     parser.add_argument("--gamma", type=float, default=1.0)
     parser.add_argument("--gae_lambda", type=float, default=0.98)
     parser.add_argument("--value_coef", type=float, default=0.5)
@@ -244,6 +247,12 @@ def parse_args():
     parser.add_argument("--target_kl", type=float, default=0.03)
     parser.add_argument("--checkpoint_dir", type=str, default=DEFAULT_PPO_CHECKPOINT_DIR)
     parser.add_argument("--checkpoint_every", type=int, default=25)
+    parser.add_argument(
+        "--resume",
+        type=lambda x: str(x).lower() in ["1", "true", "yes", "y"],
+        default=True,
+        help="Continue from <checkpoint_dir>/latest.pt if it exists",
+    )
 
     parser.add_argument(
         "--use_wandb",
@@ -274,7 +283,7 @@ def parse_args():
     parser.add_argument("--CG_iters_pnpflow", type=int, default=5)
     parser.add_argument("--pnpflow_lambda", type=float, default=1.0)
     parser.add_argument("--noise_level_img", type=float, default=0.0)
-    parser.add_argument("--pnpflow_zeta", type=float, default=1.0)
+    parser.add_argument("--pnpflow_zeta", type=float, default=0.3)
 
     return parser.parse_args()
 

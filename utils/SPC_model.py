@@ -82,4 +82,6 @@ class SPCModel(nn.Module):
         return backward_spc(y, self.H.to(y.device), pinv=False)
 
     def pseudo_inverse(self, y: torch.Tensor) -> torch.Tensor:
-        return backward_spc(y, self.H.to(y.device), pinv=True)
+        # Rows of H are orthonormal (H H^T = I_m), so the pseudo-inverse is exactly H^T.
+        # This avoids an SVD of H on every call.
+        return backward_spc(y, self.H.to(y.device), pinv=False)

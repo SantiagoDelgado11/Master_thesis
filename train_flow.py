@@ -19,6 +19,15 @@ def build_path_name(args) -> str:
     )
 
 
+@torch.no_grad()
+def update_ema(ema_state: dict, net: torch.nn.Module, decay: float) -> None:
+    for name, value in net.state_dict().items():
+        if value.dtype.is_floating_point:
+            ema_state[name].mul_(decay).add_(value.detach(), alpha=1.0 - decay)
+        else:
+            ema_state[name].copy_(value)
+
+
 def train(args):
     set_seed(args.seed)
 
@@ -90,11 +99,17 @@ def train(args):
         )
         teacher.requires_grad_(False)
 
+    # Exponential moving average of the U-Net weights; this is the copy used for sampling / solvers.
+    ema_state = {k: v.detach().clone() for k, v in model.net.state_dict().items()}
+
     start_epoch = 0
     if args.resume:
         checkpoint = torch.load(args.resume, map_location=device, weights_only=False)
         model.net.load_state_dict(checkpoint["model_state"])
         optimizer.load_state_dict(checkpoint["optimizer_state"])
+        # Checkpoints written before EMA existed start the average from the current weights.
+        ema_source = checkpoint.get("ema_state", checkpoint["model_state"])
+        ema_state = {k: v.detach().clone().to(device) for k, v in ema_source.items()}
         start_epoch = int(checkpoint["epoch"]) + 1
         if "rng_state" in checkpoint:
             torch.set_rng_state(checkpoint["rng_state"].to("cpu"))
@@ -126,6 +141,7 @@ def train(args):
             if args.grad_clip > 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
             optimizer.step()
+            update_ema(ema_state, model.net, args.ema_decay)
 
             train_loss.update(loss.item())
             data_loop_train.set_postfix(loss=train_loss.avg)
@@ -135,6 +151,7 @@ def train(args):
         checkpoint_state = {
             "epoch": epoch,
             "model_state": model.net.state_dict(),
+            "ema_state": ema_state,
             "optimizer_state": optimizer.state_dict(),
             "rng_state": torch.get_rng_state(),
             "args": vars(args),
@@ -144,7 +161,11 @@ def train(args):
 
         sampled_image_for_log = None
         if (epoch) % args.save_img == 0:
+            # Preview with the EMA weights, then restore the training weights.
+            train_state = {k: v.clone() for k, v in model.net.state_dict().items()}
+            model.net.load_state_dict(ema_state)
             sampled_images = flow.sample(model, n=1)
+            model.net.load_state_dict(train_state)
             sampled_images = ((sampled_images.clamp(-1, 1) + 1) / 2)
             sampled_grid = save_images(sampled_images, f"{images_path}/epoch_{epoch}_sampled.png")
             sampled_image_for_log = wandb.Image(sampled_grid) if args.use_wandb else None
@@ -201,6 +222,7 @@ def launch():
     parser.add_argument("--time_scale", type=float, default=1000.0, help="t in [0,1] is multiplied by this before the U-Net")
     parser.add_argument("--sample_steps", type=int, default=100, help="Euler steps used for preview samples")
     parser.add_argument("--grad_clip", type=float, default=1.0)
+    parser.add_argument("--ema_decay", type=float, default=0.999, help="EMA decay of the weights used for sampling")
     parser.add_argument("--reflow_teacher", type=str, default=None, help="Teacher v_theta checkpoint for rf reflow")
     parser.add_argument("--reflow_steps", type=int, default=100, help="Teacher ODE steps used to build reflow couplings")
     parser.add_argument(

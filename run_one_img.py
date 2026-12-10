@@ -263,7 +263,7 @@ if __name__ == "__main__":
     p.add_argument("--CG_iters_pnpflow", type=int, default=5)
     p.add_argument("--noise_level_img", type=float, default=0.0)
     p.add_argument("--pnpflow_lambda", type=float, default=1.0)
-    p.add_argument("--pnpflow_zeta", type=float, default=1.0)
+    p.add_argument("--pnpflow_zeta", type=float, default=0.3)
     p.add_argument("--policy_hidden_dim", type=int, default=DEFAULT_POLICY_HIDDEN_DIM)
 
     p.add_argument(

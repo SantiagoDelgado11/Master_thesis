@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import csv
+import os
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -37,6 +40,7 @@ class ReinforceTrainerConfig:
     gae_lambda: float = 0.98
     ppo_value_clip_eps: float = 0.2
     target_kl: float = 0.03
+    best_window: int = 20
     eps: float = 1e-8
 
 
@@ -62,7 +66,13 @@ class ReinforceTrainer:
         )
         self._running_return_mean = 0.0
         self._running_return_var = 1.0
+        self._return_stats_initialized = False
+        # "Best" is judged on the mean reward of the last `best_window` episodes: a single
+        # episode reward mostly reflects how easy that image was, not how good the policy is.
+        self._reward_window: deque[float] = deque(maxlen=max(1, int(config.best_window)))
         self._best_reward = float("-inf")
+        self._start_episode = 1
+        self._logged_rows: list[int] = []
         Path(config.checkpoint_dir).mkdir(parents=True, exist_ok=True)
 
     def _checkpoint_payload(self, episode: int, episode_log: dict[str, float]) -> dict:
@@ -73,23 +83,63 @@ class ReinforceTrainer:
             "config": self.config.__dict__,
             "metrics": episode_log,
             "best_reward": self._best_reward,
+            "running_return_mean": self._running_return_mean,
+            "running_return_var": self._running_return_var,
+            "return_stats_initialized": self._return_stats_initialized,
+            "reward_window": list(self._reward_window),
         }
+
+    @staticmethod
+    def _atomic_save(obj, path: Path) -> None:
+        tmp_path = path.with_name(path.name + ".tmp")
+        torch.save(obj, tmp_path)
+        os.replace(tmp_path, path)
+
+    def resume(self, path: str | Path | None = None) -> bool:
+        """Restore agent, optimizer and running statistics from ``latest.pt``. Returns True if resumed."""
+        path = Path(path) if path is not None else Path(self.config.checkpoint_dir) / "latest.pt"
+        if not path.exists():
+            return False
+        payload = torch.load(path, map_location=self.device, weights_only=False)
+        self.agent.load_state_dict(payload["agent_state"])
+        self.optimizer.load_state_dict(payload["optimizer_state"])
+        self._best_reward = float(payload.get("best_reward", float("-inf")))
+        self._running_return_mean = float(payload.get("running_return_mean", 0.0))
+        self._running_return_var = float(payload.get("running_return_var", 1.0))
+        self._return_stats_initialized = bool(payload.get("return_stats_initialized", False))
+        self._reward_window.clear()
+        self._reward_window.extend(payload.get("reward_window", []))
+        self._start_episode = int(payload["episode"]) + 1
+        print(f"Resumed PPO training from {path} (next episode: {self._start_episode})")
+        return True
+
+    def _append_log(self, episode_log: dict[str, float]) -> None:
+        """Append one row per episode to training_log.csv so metrics survive an interruption."""
+        log_path = Path(self.config.checkpoint_dir) / "training_log.csv"
+        fresh = self._start_episode == 1 and not self._logged_rows
+        mode = "w" if fresh else "a"
+        write_header = fresh or not log_path.exists()
+        with open(log_path, mode, newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(episode_log))
+            if write_header:
+                writer.writeheader()
+            writer.writerow(episode_log)
+        self._logged_rows.append(int(episode_log["episode"]))
 
     def _save_checkpoint(self, episode: int, episode_log: dict[str, float], is_best: bool) -> None:
         checkpoint_dir = Path(self.config.checkpoint_dir)
         payload = self._checkpoint_payload(episode, episode_log)
 
-        episode_path = checkpoint_dir / f"episode_{episode:05d}.pt"
-        latest_path = checkpoint_dir / "latest.pt"
-        latest_agent_path = checkpoint_dir / "latest_agent.pt"
+        # latest.pt is refreshed every episode (it is what `resume` reads); numbered snapshots are periodic.
+        self._atomic_save(payload, checkpoint_dir / "latest.pt")
+        self._atomic_save(self.agent.state_dict(), checkpoint_dir / "latest_agent.pt")
 
-        torch.save(payload, episode_path)
-        torch.save(payload, latest_path)
-        torch.save(self.agent.state_dict(), latest_agent_path)
+        if episode % self.config.checkpoint_every == 0 or episode == self.config.num_episodes:
+            self._atomic_save(payload, checkpoint_dir / f"episode_{episode:05d}.pt")
 
         if is_best:
-            torch.save(payload, checkpoint_dir / "best.pt")
-            torch.save(self.agent.state_dict(), checkpoint_dir / "best_agent.pt")
+            self._atomic_save(payload, checkpoint_dir / "best.pt")
+            self._atomic_save(self.agent.state_dict(), checkpoint_dir / "best_agent.pt")
 
     def _normalize(self, tensor: torch.Tensor) -> torch.Tensor:
         std = tensor.std(unbiased=False)
@@ -105,9 +155,16 @@ class ReinforceTrainer:
         mean = returns.mean().item()
         var = returns.var(unbiased=False).item() if returns.numel() > 1 else 0.0
 
-        m = self.config.returns_norm_momentum
-        self._running_return_mean = m * self._running_return_mean + (1.0 - m) * mean
-        self._running_return_var = m * self._running_return_var + (1.0 - m) * max(var, self.config.eps)
+        var = max(var, self.config.eps)
+        if not self._return_stats_initialized:
+            # Start from the first episode's statistics instead of the arbitrary (0, 1) prior.
+            self._running_return_mean = mean
+            self._running_return_var = var
+            self._return_stats_initialized = True
+        else:
+            m = self.config.returns_norm_momentum
+            self._running_return_mean = m * self._running_return_mean + (1.0 - m) * mean
+            self._running_return_var = m * self._running_return_var + (1.0 - m) * var
 
         denom = (self._running_return_var**0.5) + self.config.eps
         normalized = (returns - self._running_return_mean) / denom
@@ -137,7 +194,7 @@ class ReinforceTrainer:
         self.agent.train()
         logs: list[dict[str, float]] = []
 
-        for episode in range(1, self.config.num_episodes + 1):
+        for episode in range(self._start_episode, self.config.num_episodes + 1):
             sample: EpisodeSample = episode_sampler()
 
             trajectory, _, info = rollout_episode(
@@ -155,9 +212,16 @@ class ReinforceTrainer:
             rewards = torch.tensor(trajectory.rewards, dtype=torch.float32, device=self.device)
             dones = torch.tensor(trajectory.dones, dtype=torch.float32, device=self.device)
 
+            # The critic predicts returns in the normalized scale it is trained on, so its
+            # values are mapped back to the raw reward scale before being mixed with rewards.
+            values_for_gae = old_values
+            if self.config.normalize_returns and self._return_stats_initialized:
+                return_std = (self._running_return_var**0.5) + self.config.eps
+                values_for_gae = old_values * return_std + self._running_return_mean
+
             advantages, returns_gae = self._compute_gae(
                 rewards=rewards,
-                values=old_values,
+                values=values_for_gae,
                 dones=dones,
             )
 
@@ -234,9 +298,12 @@ class ReinforceTrainer:
                 continue
 
             episode_reward = float(sum(trajectory.rewards))
+            self._reward_window.append(episode_reward)
+            reward_avg = sum(self._reward_window) / len(self._reward_window)
             episode_log = {
                 "episode": float(episode),
                 "reward": episode_reward,
+                "reward_avg": reward_avg,
                 "selected_action": float(trajectory.actions[-1]),
                 "selected_solver": float(SOLVER_NAMES.index(info["solver"])),
                 "psnr_norm": float(psnr_norm),
@@ -258,15 +325,20 @@ class ReinforceTrainer:
                 "running_return_std": float(self._running_return_var**0.5),
             }
             logs.append(episode_log)
+            self._append_log(episode_log)
 
-            is_best = episode_reward >= self._best_reward
+            window_ready = len(self._reward_window) >= min(self._reward_window.maxlen, self.config.num_episodes)
+            is_best = window_ready and reward_avg >= self._best_reward
+            if episode == self.config.num_episodes and self._best_reward == float("-inf"):
+                is_best = True  # always leave a best_agent.pt behind
             if is_best:
-                self._best_reward = episode_reward
+                self._best_reward = reward_avg
 
             if episode % 5 == 0 or episode == 1:
                 print(
                     f"[Episode {episode:04d}] "
                     f"reward={episode_log['reward']:.3f} "
+                    f"reward_avg={episode_log['reward_avg']:.3f} "
                     f"solver={info['solver']} "
                     f"psnr_norm={episode_log['psnr_norm']:.3f} "
                     f"ssim={episode_log['ssim']:.3f} "
@@ -274,8 +346,7 @@ class ReinforceTrainer:
                     f"loss={episode_log['loss_total']:.4f}"
                 )
 
-            if episode % self.config.checkpoint_every == 0 or is_best or episode == self.config.num_episodes:
-                self._save_checkpoint(episode, episode_log, is_best=is_best)
+            self._save_checkpoint(episode, episode_log, is_best=is_best)
 
         return logs
 

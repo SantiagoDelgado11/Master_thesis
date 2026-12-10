@@ -406,7 +406,7 @@ if __name__ == "__main__":
     parser.add_argument("--CG_iters_pnpflow", type=int, default=20)
     parser.add_argument("--noise_level_img", type=float, default=0.02)
     parser.add_argument("--pnpflow_lambda", type=float, default=1.0)
-    parser.add_argument("--pnpflow_zeta", type=float, default=1.0)
+    parser.add_argument("--pnpflow_zeta", type=float, default=0.3)
     parser.add_argument("--policy_hidden_dim", type=int, default=DEFAULT_POLICY_HIDDEN_DIM)
 
     main(parser.parse_args())

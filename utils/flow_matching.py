@@ -91,7 +91,8 @@ def load_velocity_model(
         input_channels=input_channels,
         time_scale=time_scale,
     ).to(device)
-    model.net.load_state_dict(checkpoint["model_state"])
+    # Prefer the EMA weights when the checkpoint has them (older checkpoints only have model_state).
+    model.net.load_state_dict(checkpoint.get("ema_state", checkpoint["model_state"]))
     model.eval()
     return model
 

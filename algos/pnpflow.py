@@ -60,7 +60,7 @@ class PnPFlow:
         noise_level_img: float = None,
         clip_denoised: bool = False,
         device: str | torch.device = "cuda",
-        zeta: float = 1.0,
+        zeta: float = 0.3,
     ) -> None:
         self.device = torch.device(device)
         self.noise_steps = int(noise_steps)

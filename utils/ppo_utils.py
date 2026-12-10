@@ -26,7 +26,9 @@ DEFAULT_FLOWDPS_ZETA = 0.0125
 DEFAULT_PNPFLOW_CG_ITERS = 5
 DEFAULT_PNPFLOW_LAMBDA = 1.0
 DEFAULT_PNPFLOW_NOISE_LEVEL = 0.0
-DEFAULT_PNPFLOW_ZETA = 1.0
+# zeta < 1 keeps part of the source estimate x0_hat; with zeta = 1 (and noiseless y) PnPFlow
+# collapses to FlowerNullSpace and two actions become the same solver.
+DEFAULT_PNPFLOW_ZETA = 0.3
 
 SOLVER_NAMES = ["FlowerNullSpace", "FlowDPS", "PnPFlow"]
 

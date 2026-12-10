@@ -29,7 +29,7 @@ class PnPFlowSolver(BaseFlowStepSolver):
         lambda_: float = 1.0,
         noise_level_img: float = 0.0,
         clip_denoised: bool = False,
-        zeta: float = 1.0,
+        zeta: float = 0.3,
     ) -> None:
         super().__init__(
             model=model,

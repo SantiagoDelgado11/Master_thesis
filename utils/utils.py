@@ -21,8 +21,14 @@ from torch.utils.data import DataLoader
 
 
 def save_checkpoint(state, filename="checkpoint.pth.tar"):
-    """Save training checkpoint with compression to reduce size"""
-    torch.save(state, filename, _use_new_zipfile_serialization=True)
+    """Save a training checkpoint atomically.
+
+    The file is written to a temporary path and then renamed, so an interruption
+    mid-write never leaves a truncated checkpoint in place of the previous one.
+    """
+    tmp_filename = f"{filename}.tmp"
+    torch.save(state, tmp_filename, _use_new_zipfile_serialization=True)
+    os.replace(tmp_filename, filename)
     print(f"Checkpoint saved to {filename}")
 
 
