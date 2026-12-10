@@ -138,7 +138,6 @@ class PPOTrainer:
 
         # latest.pt is refreshed every update (it is what `resume` reads); numbered snapshots are periodic.
         self._atomic_save(payload, checkpoint_dir / "latest.pt")
-        self._atomic_save(self.agent.state_dict(), checkpoint_dir / "latest_agent.pt")
 
         snapshot = None
         every = max(1, int(self.config.checkpoint_every))
@@ -147,7 +146,6 @@ class PPOTrainer:
             self._atomic_save(payload, checkpoint_dir / snapshot)
 
         if is_best:
-            self._atomic_save(payload, checkpoint_dir / "best.pt")
             self._atomic_save(self.agent.state_dict(), checkpoint_dir / "best_agent.pt")
         return snapshot
 

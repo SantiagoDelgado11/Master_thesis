@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import random
 import sys
 from pathlib import Path
@@ -15,8 +14,6 @@ from tqdm import tqdm
 import wandb
 
 from utils.torchvision_compat import patch_torchvision_fake_registration
-
-os.environ.setdefault("MPLCONFIGDIR", str(Path("results") / ".matplotlib"))
 
 patch_torchvision_fake_registration()
 
@@ -221,7 +218,7 @@ def train(args) -> None:
     say(
         f"  checkpoints   : {args.checkpoint_dir}  (latest.pt every update, numbered every "
         f"{args.checkpoint_every} updates = {args.checkpoint_every * args.episodes_per_update} episodes, "
-        "best_agent.pt on validation)"
+        "best_agent.pt on validation, training_log.csv)"
     )
     say("=" * 78)
 

@@ -50,8 +50,6 @@ def resolve_agent_checkpoint(path: str | Path) -> Path:
     fallback_names = [
         candidate.name,
         "best_agent.pt",
-        "latest_agent.pt",
-        "best.pt",
         "latest.pt",
     ]
     for name in fallback_names:

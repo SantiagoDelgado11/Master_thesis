@@ -163,16 +163,15 @@ def get_time():
 
 def save_metrics(save_path):
 
+    """Create the output folders of a run: sample images and the per-epoch loss log."""
     images_path = save_path + "/images"
-    model_path = save_path + "/model"
     metrics_path = save_path + "/metrics"
 
     os.makedirs(save_path, exist_ok=True)
     os.makedirs(images_path, exist_ok=True)
-    os.makedirs(model_path, exist_ok=True)
     os.makedirs(metrics_path, exist_ok=True)
 
-    return images_path, model_path, metrics_path
+    return images_path, metrics_path
 
 
 def save_npy_metric(file, metric_name):

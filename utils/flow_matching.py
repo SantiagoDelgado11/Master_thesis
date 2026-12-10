@@ -236,7 +236,7 @@ class FlowMatching:
         x = x0
         iterator = range(steps)
         if progress:
-            iterator = tqdm(iterator, position=0)
+            iterator = tqdm(iterator, position=0, disable=None)
         for k in iterator:
             t = torch.full((x.shape[0],), k * dt, device=x.device)
             x = x + dt * model(x, t)

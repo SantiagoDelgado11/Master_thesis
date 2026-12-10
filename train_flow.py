@@ -33,7 +33,7 @@ def train(args):
 
     path_name = build_path_name(args)
     args.save_path = os.path.join(args.save_path, path_name)
-    images_path, model_path, metrics_path = save_metrics(args.save_path)
+    images_path, metrics_path = save_metrics(args.save_path)
 
     # Create checkpoint directory
     checkpoint_dir = os.path.join(args.save_path, "checkpoints")
@@ -118,7 +118,8 @@ def train(args):
     for epoch in range(start_epoch, args.epochs):
         model.train()
         train_loss = AverageMeter()
-        data_loop_train = tqdm(enumerate(train_loader), total=len(train_loader), colour="red")
+        # disable=None hides the bar when the output is redirected to a file (e.g. run_pipeline.py logs).
+        data_loop_train = tqdm(enumerate(train_loader), total=len(train_loader), colour="red", disable=None)
 
         for _, train_data in data_loop_train:
             images = train_data[0]

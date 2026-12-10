@@ -1,8 +1,5 @@
 import argparse
 import os
-from pathlib import Path
-
-os.environ.setdefault("MPLCONFIGDIR", str(Path("results") / ".matplotlib"))
 
 import matplotlib.pyplot as plt
 import torch
