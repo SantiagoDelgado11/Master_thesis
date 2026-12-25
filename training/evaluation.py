@@ -8,27 +8,34 @@ from tqdm import tqdm
 from agents.agent import PPOAgent
 from environment.flow_env import EpisodeSample, FlowSolverEnv
 from environment.reward import psnr_db, ssim_value
+from solvers.solver_library import SOLVER_LETTERS
 
-# One letter per solver, in action order (see solvers.solver_library.SolverLibrary).
-POLICY_LETTERS = {"F": 0, "D": 1, "P": 2}
+# One letter per solver, in action order: P PnPFlow, F Flower, O OTODE, G FIG, C FlowChef.
+POLICY_LETTERS = SOLVER_LETTERS
 
-ActionFn = Callable[[torch.Tensor, int], int]
+# (state, action mask, step index) -> action
+ActionFn = Callable[[torch.Tensor, torch.Tensor, int], int]
+
+
+def episode_seed(seed: int, image_index: int) -> int:
+    """Seed of the episode of image ``image_index`` in repetition ``seed`` (same for every policy)."""
+    return 1000 * int(seed) + int(image_index)
 
 
 def fixed_policy(spec: str, steps: int) -> ActionFn:
-    """Parse a fixed policy: 'F', 'D' or 'P' (always that solver), or 'D>F@0.5'
-    (FlowDPS for the first 50% of the steps, FlowerNullSpace afterwards)."""
+    """Parse a fixed policy: one letter (always that solver) or 'F>O@0.5' (Flower for the first
+    50% of the steps, OT-ODE afterwards). The policy fails if it asks for a masked action."""
     if ">" in spec:
         solvers, fraction = spec.split("@")
         first, second = (POLICY_LETTERS[name] for name in solvers.split(">"))
         cut = int(round(float(fraction) * steps))
-        return lambda state, k: first if k < cut else second
+        return lambda state, mask, k: first if k < cut else second
     action = POLICY_LETTERS[spec]
-    return lambda state, k: action
+    return lambda state, mask, k: action
 
 
 def compress_actions(actions: Sequence[int]) -> str:
-    """Run-length summary of an episode, e.g. [0, 0, 0, 1, 1] -> 'F3 D2'."""
+    """Run-length summary of an episode, e.g. [1, 1, 1, 2, 2] -> 'F3 O2'."""
     letters = {index: letter for letter, index in POLICY_LETTERS.items()}
     runs: list[list] = []
     for action in actions:
@@ -40,13 +47,22 @@ def compress_actions(actions: Sequence[int]) -> str:
 
 
 def agent_policy(agent: PPOAgent) -> ActionFn:
-    """Deterministic (argmax) policy of a trained agent."""
+    """Deterministic policy of a trained agent: argmax over the allowed actions."""
 
-    def act(state: torch.Tensor, k: int) -> int:
+    def act(state: torch.Tensor, mask: torch.Tensor, k: int) -> int:
         with torch.no_grad():
-            return agent.select_action(state.unsqueeze(0), deterministic=True).action
+            return agent.select_action(state.unsqueeze(0), mask.unsqueeze(0), deterministic=True).action
 
     return act
+
+
+def _summary(psnr: torch.Tensor, ssim: torch.Tensor) -> dict:
+    return {
+        "psnr": float(psnr.mean()),
+        "ssim": float(ssim.mean()),
+        "psnr_std_images": float(psnr.mean(dim=1).std(unbiased=False)),
+        "psnr_std_seeds": float(psnr.std(dim=1, unbiased=False).mean()),
+    }
 
 
 def evaluate_policy(
@@ -58,14 +74,11 @@ def evaluate_policy(
 ) -> dict:
     """Run ``act`` on every sample with every seed and score the returned image x_N.
 
-    The global RNG state is restored afterwards, so calling this during training does not change
-    the training trajectory. ``progress`` is the label of an optional (transient) tqdm bar.
-    Different policies consume the random stream differently, so compare
-    them over several seeds: a single seed moves the PSNR of one image by a few tenths of a dB.
+    Episode (i, seed) always has the same measurements, the same x_0 and the same noise stream
+    (``episode_seed``), whatever the policy, so policies are compared on paired episodes. The
+    environment draws from its own generators: the global RNG is not touched.
+    ``progress`` is the label of an optional (transient) tqdm bar.
     """
-    cpu_state = torch.random.get_rng_state()
-    cuda_state = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
-
     psnr = torch.zeros(len(samples), len(seeds))
     ssim = torch.zeros(len(samples), len(seeds))
     actions: list[list[int]] = []
@@ -80,12 +93,11 @@ def evaluate_policy(
     try:
         for i, sample in enumerate(samples):
             for j, seed in enumerate(seeds):
-                torch.manual_seed(1000 * int(seed) + i)
-                state = env.reset(sample)
+                state, mask = env.reset(sample, seed=episode_seed(seed, i))
                 done, episode_actions = False, []
                 while not done:
-                    action = int(act(state, len(episode_actions)))
-                    state, _, done, _ = env.step(action)
+                    action = int(act(state, mask, len(episode_actions)))
+                    state, mask, _, done, _ = env.step(action)
                     episode_actions.append(action)
                 psnr[i, j] = psnr_db(env.x_current, env.x_true)
                 ssim[i, j] = ssim_value(env.x_current, env.x_true)
@@ -93,14 +105,42 @@ def evaluate_policy(
                 bar.update(1)
     finally:
         bar.close()
-        torch.random.set_rng_state(cpu_state)
-        if cuda_state is not None:
-            torch.cuda.set_rng_state_all(cuda_state)
 
-    return {
-        "psnr": float(psnr.mean()),
-        "ssim": float(ssim.mean()),
-        "psnr_std_images": float(psnr.mean(dim=1).std(unbiased=False)),
-        "psnr_std_seeds": float(psnr.std(dim=1, unbiased=False).mean()),
-        "actions": actions,
-    }
+    return {**_summary(psnr, ssim), "actions": actions}
+
+
+def evaluate_fixed_solver(
+    env: FlowSolverEnv,
+    action: int,
+    samples: Sequence[EpisodeSample],
+    seeds: Sequence[int] = (0,),
+    progress: str | None = None,
+) -> dict:
+    """Score one solver used alone, as published, on the same episodes as ``evaluate_policy``.
+
+    For the solvers that are available from t = 0 this is the episode in which the agent always
+    picks that action. OT-ODE is masked before t0, so alone it starts from
+    x_{t0} = t0 A^T y + (1 - t0) x_0 (``FlowSolver.initial_state``).
+    """
+    psnr = torch.zeros(len(samples), len(seeds))
+    ssim = torch.zeros(len(samples), len(seeds))
+    bar = tqdm(
+        total=len(samples) * len(seeds),
+        desc=progress or "",
+        unit="ep",
+        leave=False,
+        dynamic_ncols=True,
+        disable=progress is None,
+    )
+    try:
+        for i, sample in enumerate(samples):
+            for j, seed in enumerate(seeds):
+                env.begin_episode(sample, seed=episode_seed(seed, i))
+                x = env.run_fixed(action)
+                psnr[i, j] = psnr_db(x, env.x_true)
+                ssim[i, j] = ssim_value(x, env.x_true)
+                bar.update(1)
+    finally:
+        bar.close()
+
+    return _summary(psnr, ssim)

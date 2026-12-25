@@ -1,7 +1,12 @@
 import subprocess
 import sys
 
-from utils.ppo_utils import DEFAULT_FLOW_STEPS, DEFAULT_FLOW_WEIGHTS, DEFAULT_FLOWDPS_ZETA
+from utils.ppo_utils import (
+    DEFAULT_FLOW_STEPS,
+    DEFAULT_FLOW_WEIGHTS,
+    DEFAULT_MEASUREMENT_NOISE_STD,
+    DEFAULT_SAMPLING_RATIO,
+)
 
 
 image_size = 32
@@ -13,19 +18,12 @@ use_wandb = "False"
 device = "cuda"
 weights = DEFAULT_FLOW_WEIGHTS  # Flow matching weights (train_flow.py)
 
-sampling_ratio = 0.5
+sampling_ratio = DEFAULT_SAMPLING_RATIO
 sampling_method = "hadamard"
-algo = "FlowerNullSpace"  # FlowerNullSpace | FlowDPS | PnPFlow | PPO
+algo = "Flower"  # PnPFlow | Flower | OTODE | FIG | FlowChef | PPO (parameters: configs/solvers.json)
 hadamard_ordering = "lowfreq"  # lowfreq | natural
-measurement_noise_std = 0.0
+measurement_noise_std = DEFAULT_MEASUREMENT_NOISE_STD
 flow_steps = DEFAULT_FLOW_STEPS
-
-
-# FlowerNullSpace parameters
-flower_eta = 1.0
-
-# FlowDPS parameters (guidance rate: per-step size = zeta / flow_steps)
-flowdps_zeta = DEFAULT_FLOWDPS_ZETA
 
 
 project_name = "MASTER_TESIS_FLOW"
@@ -48,8 +46,6 @@ comando = [
     "--sampling_method", sampling_method,
     "--algo", algo,
     "--flow_steps", str(flow_steps),
-    "--flower_eta", str(flower_eta),
-    "--flowdps_zeta", str(flowdps_zeta),
     "--hadamard_ordering", hadamard_ordering,
     "--measurement_noise_std", str(measurement_noise_std),
     "--use_wandb", use_wandb,

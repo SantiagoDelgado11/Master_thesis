@@ -6,7 +6,14 @@ import torch
 from tqdm import tqdm
 from torch import optim
 import logging
-from utils.flow_matching import FM_METHODS, FlowMatching, build_velocity_unet, load_velocity_model
+from utils.flow_matching import (
+    DEFAULT_UNET,
+    FM_METHODS,
+    FlowMatching,
+    build_velocity_unet,
+    checkpoint_unet_config,
+    load_velocity_model,
+)
 from utils.utils import save_checkpoint
 from torchvision.datasets import CIFAR10
 from torch.utils.data import DataLoader, TensorDataset
@@ -16,6 +23,9 @@ def build_path_name(args) -> str:
     return (
         f"fm_{args.fm_method}_e_{args.epochs}_bs_{args.batch_size}_lr_{args.lr}_seed_{args.seed}"
         f"_img_{args.image_size}_gpu_{args.gpu_id}_c_{args.channels}_si_{args.save_img}"
+        # U-Net size, so that a different size never overwrites an existing run.
+        f"_nc_{getattr(args, 'num_channels', DEFAULT_UNET['num_channels'])}"
+        f"_rb_{getattr(args, 'num_res_blocks', DEFAULT_UNET['num_res_blocks'])}"
     )
 
 
@@ -31,8 +41,18 @@ def update_ema(ema_state: dict, net: torch.nn.Module, decay: float) -> None:
 def train(args):
     set_seed(args.seed)
 
-    path_name = build_path_name(args)
-    args.save_path = os.path.join(args.save_path, path_name)
+    checkpoint = None
+    if args.resume:
+        # A resumed run keeps the U-Net size it was trained with and keeps writing next to its checkpoint.
+        checkpoint = torch.load(args.resume, map_location=args.device, weights_only=False)
+        unet_config = checkpoint_unet_config(checkpoint.get("args", {}), args.num_channels, args.num_res_blocks)
+        for key, value in unet_config.items():
+            setattr(args, key, value)
+        args.save_path = os.path.dirname(os.path.dirname(os.path.abspath(args.resume)))
+        path_name = os.path.basename(args.save_path)
+    else:
+        path_name = build_path_name(args)
+        args.save_path = os.path.join(args.save_path, path_name)
     images_path, metrics_path = save_metrics(args.save_path)
 
     # Create checkpoint directory
@@ -74,6 +94,9 @@ def train(args):
         num_res_blocks=args.num_res_blocks,
         input_channels=args.channels,
         time_scale=args.time_scale,
+        num_heads=args.num_heads,
+        num_head_channels=args.num_head_channels,
+        dropout=args.dropout,
     ).to(device)
     optimizer = optim.AdamW(model.parameters(), lr=args.lr)
     flow = FlowMatching(
@@ -103,8 +126,7 @@ def train(args):
     ema_state = {k: v.detach().clone() for k, v in model.net.state_dict().items()}
 
     start_epoch = 0
-    if args.resume:
-        checkpoint = torch.load(args.resume, map_location=device, weights_only=False)
+    if checkpoint is not None:
         model.net.load_state_dict(checkpoint["model_state"])
         optimizer.load_state_dict(checkpoint["optimizer_state"])
         # Checkpoints written before EMA existed start the average from the current weights.
@@ -207,8 +229,17 @@ def launch():
         help="Path to checkpoint file to resume training (e.g., 'latest.pth.tar')",
     )
     parser.add_argument("--image_size", type=int, default=32)
-    parser.add_argument("--num_channels", type=int, default=64)
-    parser.add_argument("--num_res_blocks", type=int, default=3)
+    # ---- U-Net size (ignored with --resume: the checkpoint's size is used) ----
+    parser.add_argument("--num_channels", type=int, default=DEFAULT_UNET["num_channels"])
+    parser.add_argument("--num_res_blocks", type=int, default=DEFAULT_UNET["num_res_blocks"])
+    parser.add_argument("--num_heads", type=int, default=DEFAULT_UNET["num_heads"])
+    parser.add_argument(
+        "--num_head_channels",
+        type=int,
+        default=DEFAULT_UNET["num_head_channels"],
+        help="Channels per attention head; -1 uses --num_heads heads instead",
+    )
+    parser.add_argument("--dropout", type=float, default=DEFAULT_UNET["dropout"])
 
     # ---- Flow matching ----
     parser.add_argument(

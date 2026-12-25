@@ -9,7 +9,7 @@ from torch import nn
 class PolicyNetwork(nn.Module):
     """PPO actor-critic MLP with orthogonal initialization."""
 
-    def __init__(self, state_dim: int, action_dim: int = 3, hidden_dim: int = 256) -> None:
+    def __init__(self, state_dim: int, action_dim: int, hidden_dim: int = 256) -> None:
         super().__init__()
         self.backbone = nn.Sequential(
             nn.Linear(state_dim, hidden_dim),

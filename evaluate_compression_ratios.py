@@ -18,16 +18,15 @@ from torchmetrics.image import PeakSignalNoiseRatio, StructuralSimilarityIndexMe
 from torchvision import transforms
 from torchvision.datasets import CIFAR10
 
-from algos.flowdps import FlowDPS
-from algos.flower_nullspace import FlowerNullSpace
-from algos.pnpflow import PnPFlow
+from algos.fixed_solver import FixedSolver
 from algos.ppo import PPO
+from solvers.solver_library import DEFAULT_SOLVER_CONFIG, SOLVER_NAMES, load_solver_config, tuning_mismatches
 from utils.SPC_model import SPCModel
 from utils.flow_matching import load_velocity_model
 from utils.ppo_utils import (
     DEFAULT_FLOW_STEPS,
     DEFAULT_FLOW_WEIGHTS,
-    DEFAULT_FLOWDPS_ZETA,
+    DEFAULT_MEASUREMENT_NOISE_STD,
     DEFAULT_POLICY_HIDDEN_DIM,
     DEFAULT_PPO_AGENT_WEIGHTS,
     DEFAULT_PPO_ALGO,
@@ -47,12 +46,7 @@ FIELDNAMES = [
     "l2_error",
 ]
 
-METHOD_LABELS = {
-    "FlowerNullSpace": "FlowerNullSpace",
-    "FlowDPS": "FlowDPS",
-    "PnPFlow": "PnPFlow",
-    DEFAULT_PPO_ALGO: "Agent (Proposed)",
-}
+METHOD_LABELS = {**{name: name for name in SOLVER_NAMES}, DEFAULT_PPO_ALGO: "Agent (Proposed)"}
 
 
 def build_backbone(weights_path: str, image_size: int, device: torch.device) -> torch.nn.Module:
@@ -171,73 +165,20 @@ def write_summary(csv_path: Path, summary_path: Path) -> None:
 
 
 def run_method(opt, method: str, model, operator, y, gt, device: torch.device) -> tuple[torch.Tensor, dict | None]:
-    if method == "FlowDPS":
-        diff = FlowDPS(
-            device=device,
-            img_size=opt.image_size,
-            noise_steps=opt.flow_steps,
-            channels=3,
-            zeta=opt.flowdps_zeta,
-            clip_denoised=False,
-        )
-        return diff.sample(model=model, y=y, forward_pass=operator.forward_pass), None
-
-    if method == "FlowerNullSpace":
-        diff = FlowerNullSpace(
-            device=device,
-            img_size=opt.image_size,
-            noise_steps=opt.flow_steps,
-            channels=3,
-            eta=opt.flower_eta,
-        )
-        return (
-            diff.sample(
-                model=model,
-                y=y,
-                forward_pass=operator.forward_pass,
-                pseudo_inverse=operator.pseudo_inverse,
-                ground_truth=gt,
-                track_metrics=False,
-            ),
-            None,
-        )
-
-    if method == "PnPFlow":
-        diff = PnPFlow(
-            device=device,
-            img_size=opt.image_size,
-            noise_steps=opt.flow_steps,
-            channels=3,
-            noise_level_img=opt.measurement_noise_std,
-            zeta=opt.pnpflow_zeta,
-            lambda_=opt.pnpflow_lambda,
-        )
-        return (
-            diff.sample(
-                model=model,
-                y=y,
-                forward_pass=operator.forward_pass,
-                transpose_pass=operator.transpose_pass,
-            ),
-            None,
-        )
+    if method in SOLVER_NAMES:
+        diff = FixedSolver(model, method, opt.solver_params, noise_steps=opt.flow_steps)
+        return diff.sample(y=y, operator=operator, sigma_n=opt.measurement_noise_std), None
 
     if method == DEFAULT_PPO_ALGO:
         diff = PPO(
             model=model,
             agent_weights=opt.agent_weights,
             device=device,
-            img_size=opt.image_size,
+            solver_params=opt.solver_params,
             noise_steps=opt.flow_steps,
-            channels=3,
             hidden_dim=opt.policy_hidden_dim,
-            flower_eta=opt.flower_eta,
-            flowdps_zeta=opt.flowdps_zeta,
-            pnpflow_lambda=opt.pnpflow_lambda,
-            noise_level_img=opt.measurement_noise_std,
-            pnpflow_zeta=opt.pnpflow_zeta,
         )
-        return diff.sample(y=y, operator=operator)
+        return diff.sample(y=y, operator=operator, sigma_n=opt.measurement_noise_std)
 
     raise ValueError(f"Unknown method: {method}")
 
@@ -318,10 +259,23 @@ def main(opt) -> None:
     indices = list(range(opt.start_idx, opt.start_idx + opt.num_images))
     figure_indices = set(opt.figure_indices)
 
+    solver_config = load_solver_config(opt.solver_config)
+    opt.solver_params = solver_config["solvers"]
+
     for ratio in opt.ratios:
         operator = SPCModel(
             im_size=opt.image_size, compression_ratio=ratio, ordering=opt.hadamard_ordering
         ).to(device)
+        # FlowChef's s depends on M and every parameter was tuned for one problem: say so.
+        for mismatch in tuning_mismatches(
+            solver_config,
+            flow_steps=opt.flow_steps,
+            sampling_ratio=ratio,
+            measurement_noise_std=opt.measurement_noise_std,
+            hadamard_ordering=opt.hadamard_ordering,
+            image_size=opt.image_size,
+        ):
+            print(f"WARNING: solver parameters not tuned for this problem ({mismatch}). Run tune_solvers.py --write_config.")
         for idx in indices:
             gt = dataset[idx][0].unsqueeze(0).to(device) * 2 - 1
             # Every method sees the same (optionally noisy) measurements of this image.
@@ -396,7 +350,7 @@ if __name__ == "__main__":
     parser.add_argument("--figure_indices", type=int, nargs="+", default=[0, 1, 2])
     parser.add_argument("--ratios", type=float, nargs="+", default=[0.05, 0.1, 0.2, 0.3, 0.4])
     parser.add_argument(
-        "--methods", type=str, nargs="+", default=["FlowerNullSpace", "FlowDPS", "PnPFlow", DEFAULT_PPO_ALGO]
+        "--methods", type=str, nargs="+", default=SOLVER_NAMES + [DEFAULT_PPO_ALGO]
     )
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--device", type=str, default="cuda")
@@ -404,17 +358,19 @@ if __name__ == "__main__":
     parser.add_argument("--resume", action="store_true", help="Skip rows already present in per_image_metrics.csv")
 
     parser.add_argument("--flow_steps", type=int, default=DEFAULT_FLOW_STEPS, help="N, with dt = 1/N")
-    parser.add_argument("--flower_eta", type=float, default=1.0)
-    parser.add_argument("--flowdps_zeta", type=float, default=DEFAULT_FLOWDPS_ZETA, help="Guidance rate (step = zeta / N)")
+    parser.add_argument(
+        "--solver_config",
+        type=str,
+        default=DEFAULT_SOLVER_CONFIG,
+        help="JSON file with the parameters of the five solvers (written by tune_solvers.py)",
+    )
     parser.add_argument("--hadamard_ordering", type=str, default="lowfreq", choices=["lowfreq", "natural"])
     parser.add_argument(
         "--measurement_noise_std",
         type=float,
-        default=0.0,
-        help="Std of the Gaussian noise added to y; also the sigma_n used by the PnPFlow prox",
+        default=DEFAULT_MEASUREMENT_NOISE_STD,
+        help="Std sigma_n of the Gaussian noise added to y (images in [-1, 1]); Flower and OT-ODE use it",
     )
-    parser.add_argument("--pnpflow_lambda", type=float, default=1.0)
-    parser.add_argument("--pnpflow_zeta", type=float, default=0.3)
     parser.add_argument("--policy_hidden_dim", type=int, default=DEFAULT_POLICY_HIDDEN_DIM)
 
     main(parser.parse_args())

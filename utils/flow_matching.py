@@ -28,6 +28,11 @@ from guided_diffusion.script_util import create_model
 
 FM_METHODS = ("cfm", "otcfm", "rf")
 DEFAULT_TIME_SCALE = 1000.0
+# U-Net size: the usual CIFAR-10 configuration in the flow matching literature
+# (torchcfm, examples/images/cifar10/train_cifar10.py).
+DEFAULT_UNET = {"num_channels": 128, "num_res_blocks": 2, "num_heads": 4, "num_head_channels": 64, "dropout": 0.1}
+# Checkpoints written before the full size was stored in them are this smaller model.
+LEGACY_UNET = {"num_channels": 64, "num_res_blocks": 3, "num_heads": 1, "num_head_channels": -1, "dropout": 0.0}
 
 
 class VelocityField(nn.Module):
@@ -53,30 +58,58 @@ class VelocityField(nn.Module):
 
 def build_velocity_unet(
     image_size: int = 32,
-    num_channels: int = 64,
-    num_res_blocks: int = 3,
+    num_channels: int = DEFAULT_UNET["num_channels"],
+    num_res_blocks: int = DEFAULT_UNET["num_res_blocks"],
     input_channels: int = 3,
     time_scale: float = DEFAULT_TIME_SCALE,
+    num_heads: int = DEFAULT_UNET["num_heads"],
+    num_head_channels: int = DEFAULT_UNET["num_head_channels"],
+    dropout: float = DEFAULT_UNET["dropout"],
 ) -> VelocityField:
-    """Same U-Net used by the diffusion project, reinterpreted as v_theta(x_t, t)."""
+    """Same U-Net family used by the diffusion project, reinterpreted as v_theta(x_t, t)."""
     net = create_model(
         image_size=image_size,
         num_channels=num_channels,
         num_res_blocks=num_res_blocks,
         input_channels=input_channels,
+        num_heads=num_heads,
+        num_head_channels=num_head_channels,
+        dropout=dropout,
     )
     return VelocityField(net, time_scale=time_scale)
+
+
+def checkpoint_unet_config(
+    ckpt_args: dict, num_channels: int | None = None, num_res_blocks: int | None = None
+) -> dict:
+    """U-Net size of a checkpoint, so that it is always rebuilt as it was trained.
+
+    The size saved by ``train_flow.py`` wins. Older checkpoints only stored channels and residual
+    blocks (the rest is ``LEGACY_UNET``); ``num_channels`` / ``num_res_blocks`` are only used for
+    checkpoints that stored nothing.
+    """
+    if "num_heads" in ckpt_args:
+        return {key: ckpt_args[key] for key in DEFAULT_UNET}
+    config = dict(LEGACY_UNET)
+    for key, fallback in (("num_channels", num_channels), ("num_res_blocks", num_res_blocks)):
+        value = ckpt_args.get(key, fallback)
+        if value is not None:
+            config[key] = int(value)
+    return config
 
 
 def load_velocity_model(
     weights_path: str | Path,
     image_size: int,
     device: str | torch.device,
-    num_channels: int = 64,
-    num_res_blocks: int = 3,
+    num_channels: int | None = None,
+    num_res_blocks: int | None = None,
     input_channels: int = 3,
 ) -> VelocityField:
-    """Load a v_theta checkpoint written by ``train_flow.py`` (key ``model_state`` = U-Net weights)."""
+    """Load a v_theta checkpoint written by ``train_flow.py`` (key ``model_state`` = U-Net weights).
+
+    The U-Net size is read from the checkpoint (see ``checkpoint_unet_config``).
+    """
     if not Path(weights_path).exists():
         raise FileNotFoundError(f"Flow matching checkpoint not found: {weights_path}")
 
@@ -86,10 +119,9 @@ def load_velocity_model(
 
     model = build_velocity_unet(
         image_size=image_size,
-        num_channels=num_channels,
-        num_res_blocks=num_res_blocks,
         input_channels=input_channels,
         time_scale=time_scale,
+        **checkpoint_unet_config(ckpt_args, num_channels, num_res_blocks),
     ).to(device)
     # Prefer the EMA weights when the checkpoint has them (older checkpoints only have model_state).
     model.net.load_state_dict(checkpoint.get("ema_state", checkpoint["model_state"]))

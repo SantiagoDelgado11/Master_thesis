@@ -6,8 +6,10 @@ import torch
 
 from agents.agent import PPOAgent
 from environment.state_builder import StateBuilder
+from solvers.base_flow_solver import LinearProblem, check_operator, randn_like
+from solvers.solver_library import build_solver_library
 from utils.flow_matching import flow_time
-from utils.ppo_utils import build_solver_library, load_agent_checkpoint
+from utils.ppo_utils import load_agent_checkpoint
 
 
 class PPO:
@@ -18,45 +20,40 @@ class PPO:
         model: torch.nn.Module,
         agent_weights: str,
         device: str | torch.device,
-        img_size: int = 32,
-        noise_steps: int = 100,
-        channels: int = 3,
+        solver_params: dict,
+        noise_steps: int,
         hidden_dim: int = 256,
-        flower_eta: float = 1.0,
-        flowdps_zeta: float = 6.0,
-        pnpflow_lambda: float = 1.0,
-        noise_level_img: float = 0.0,
-        pnpflow_zeta: float = 0.3,
     ) -> None:
         self.device = torch.device(device)
-        self.noise_steps = int(noise_steps)
-        self.state_builder = StateBuilder()
-        self.solver_library = build_solver_library(
-            model=model,
-            device=self.device,
-            image_size=img_size,
-            channels=channels,
-            flow_steps=self.noise_steps,
-            flower_eta=flower_eta,
-            flowdps_zeta=flowdps_zeta,
-            pnpflow_lambda=pnpflow_lambda,
-            pnpflow_noise_level_img=noise_level_img,
-            pnpflow_zeta=pnpflow_zeta,
-        )
+        self.model = model
+        self.solver_library = build_solver_library(model, noise_steps, solver_params)
+        self.noise_steps = self.solver_library.steps
+        self.state_builder = StateBuilder(action_count=self.solver_library.action_dim)
         self.agent = PPOAgent(
             state_dim=self.state_builder.state_dim,
             action_dim=self.solver_library.action_dim,
             hidden_dim=hidden_dim,
         ).to(self.device)
-        load_agent_checkpoint(self.agent, agent_weights, self.device)
+        # Fails if the agent was trained with other solvers or other solver parameters.
+        load_agent_checkpoint(self.agent, agent_weights, self.device, self.solver_library)
         self.agent.eval()
 
-    def sample(self, y: torch.Tensor, operator) -> tuple[torch.Tensor, dict]:
-        """Same loop as FlowSolverEnv (same estimator, same state), without ground truth."""
+    def sample(
+        self,
+        y: torch.Tensor,
+        operator,
+        sigma_n: float,
+        generator: torch.Generator | None = None,
+    ) -> tuple[torch.Tensor, dict]:
+        """Same loop as FlowSolverEnv (same estimator, same state, same mask), without ground truth."""
         y = y.to(self.device)
-        solver = self.solver_library.flower_solver
-        model = solver.model
-        x_t = torch.randn((1, solver.channels, solver.img_size, solver.img_size), device=self.device)
+        problem = LinearProblem(A=operator.forward_pass, At=operator.transpose_pass, y=y, sigma_n=sigma_n)
+        image_shape = operator.transpose_pass(y).shape
+        check_operator(operator.forward_pass, operator.transpose_pass, image_shape, device=self.device)
+        if generator is None:
+            seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
+            generator = torch.Generator(device=self.device).manual_seed(seed)
+        x_t = randn_like(torch.empty(image_shape, device=self.device), generator)
 
         previous_x1_hat, residual_ratio, previous_action = None, None, None
         actions: list[int] = []
@@ -64,7 +61,7 @@ class PPO:
         for timestep in range(self.noise_steps):
             t = flow_time(timestep, self.noise_steps)
             with torch.no_grad():
-                velocity = model(x_t, t)
+                velocity = self.model(x_t, t)
             x1_hat = x_t + (1.0 - t) * velocity
 
             state, residual_ratio = self.state_builder.build(
@@ -77,13 +74,15 @@ class PPO:
                 flow_time=t,
                 previous_action=previous_action,
             )
+            mask = self.solver_library.action_mask(t).to(self.device)
             with torch.no_grad():
-                action = self.agent.select_action(state.unsqueeze(0), deterministic=True).action
+                action = self.agent.select_action(
+                    state.unsqueeze(0), mask.unsqueeze(0), deterministic=True
+                ).action
 
-            result = self.solver_library.apply_solver_step(
-                action=action, x_t=x_t, timestep=timestep, y=y, Phi=operator, velocity=velocity
-            )
-            x_t = result.x_next.detach()
+            x_t = self.solver_library.step(
+                action, x_t, timestep, problem, v=velocity, generator=generator
+            ).detach()
             previous_x1_hat, previous_action = x1_hat, action
             actions.append(action)
 

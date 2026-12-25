@@ -6,12 +6,15 @@ import torch
 class StateBuilder:
     """Bounded state vector for solver selection (10 scalar features + one-hot previous action).
 
+    ``action_count`` is the size of the bank of solvers (``SolverLibrary.action_dim``): with the
+    five solvers of docs/solvers_matematica.md the state has 10 + 5 = 15 components.
+
     Every feature is computed from the same estimator, whatever the previous action was:
         x1_hat = x_t + (1 - t) v_theta(x_t, t)      at the current (x_t, t).
     None of them needs the ground truth, so the same code runs at training and at inference.
     """
 
-    def __init__(self, args=None, action_count: int = 3) -> None:
+    def __init__(self, action_count: int, args=None) -> None:
         self.eps = float(getattr(args, "eps", 1e-8))
         self.action_count = int(action_count)
         self.state_dim = 10 + self.action_count

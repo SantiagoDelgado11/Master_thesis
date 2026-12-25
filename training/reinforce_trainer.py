@@ -17,7 +17,8 @@ from agents.agent import PPOAgent
 from environment.flow_env import EpisodeSample, FlowSolverEnv
 from environment.reward import ssim_value
 from training.rollout import rollout_episode
-from utils.ppo_utils import DEFAULT_PPO_CHECKPOINT_DIR, SOLVER_NAMES
+from solvers.solver_library import check_agent_solvers
+from utils.ppo_utils import DEFAULT_PPO_CHECKPOINT_DIR
 
 
 @dataclass
@@ -64,6 +65,7 @@ class PPOTrainer:
         self.env = env
         self.config = config
         self.device = torch.device(device)
+        self.solver_names = list(env.solver_library.solver_names)
 
         self.optimizer = optim.Adam(
             self.agent.parameters(),
@@ -83,6 +85,8 @@ class PPOTrainer:
         return {
             "update": update,
             "agent_state": self.agent.state_dict(),
+            # Name and parameters of every solver: the actions only mean something with this bank.
+            "solver_bank": self.env.solver_library.describe(),
             "optimizer_state": self.optimizer.state_dict(),
             "config": self.config.__dict__,
             "metrics": update_log,
@@ -109,6 +113,7 @@ class PPOTrainer:
                 f"{path} was written by the previous trainer (different state and reward). "
                 "Use a new --checkpoint_dir or pass --resume false."
             )
+        check_agent_solvers(payload, self.env.solver_library, path)
         self.agent.load_state_dict(payload["agent_state"])
         self.optimizer.load_state_dict(payload["optimizer_state"])
         self._best_score = float(payload.get("best_score", float("-inf")))
@@ -146,7 +151,8 @@ class PPOTrainer:
             self._atomic_save(payload, checkpoint_dir / snapshot)
 
         if is_best:
-            self._atomic_save(self.agent.state_dict(), checkpoint_dir / "best_agent.pt")
+            best = {key: payload[key] for key in ("update", "agent_state", "solver_bank", "metrics")}
+            self._atomic_save(best, checkpoint_dir / "best_agent.pt")
         return snapshot
 
     # ------------------------------------------------------------------ returns / advantages
@@ -200,7 +206,7 @@ class PPOTrainer:
 
     def _collect(self, episode_sampler: Callable[[], EpisodeSample], show_progress: bool) -> dict:
         """Roll out `episodes_per_update` episodes; GAE is computed separately for each one."""
-        keys = ("states", "actions", "log_probs", "values", "advantages", "returns")
+        keys = ("states", "masks", "actions", "log_probs", "values", "advantages", "returns")
         batch: dict = {key: [] for key in keys}
         episode_returns, final_psnr, final_ssim, psnr_gain = [], [], [], []
 
@@ -229,6 +235,7 @@ class PPOTrainer:
             advantages, returns = self._compute_gae(rewards=rewards, values=values_for_gae, dones=dones)
 
             batch["states"].append(torch.stack(trajectory.states).to(self.device))
+            batch["masks"].append(torch.stack(trajectory.masks).to(self.device))
             batch["actions"].append(torch.tensor(trajectory.actions, dtype=torch.long, device=self.device))
             batch["log_probs"].append(torch.stack(trajectory.log_probs).to(self.device).view(-1).detach())
             batch["values"].append(values)
@@ -241,6 +248,8 @@ class PPOTrainer:
             episodes.set_postfix_str(f"last PSNR {final_psnr[-1]:.2f} dB")
 
         out = {key: torch.cat(value) for key, value in batch.items()}
+        if not bool(out["masks"].gather(1, out["actions"].unsqueeze(1)).all()):
+            raise RuntimeError("A masked action reached the rollout buffer.")
         out["episode_returns"] = episode_returns
         out["final_psnr"] = final_psnr
         out["final_ssim"] = final_ssim
@@ -265,8 +274,7 @@ class PPOTrainer:
         show = sys.stderr.isatty() if progress is None else bool(progress)
         say = tqdm.write if show else (lambda message: print(message, flush=True))
         mean = lambda values: float(sum(values) / max(len(values), 1))  # noqa: E731
-        labels = {"FlowerNullSpace": "Flower", "FlowDPS": "DPS", "PnPFlow": "PnP"}
-        short = {name: labels.get(name, name) for name in SOLVER_NAMES}
+        names = self.solver_names
 
         self.agent.train()
         logs: list[dict[str, float]] = []
@@ -283,7 +291,7 @@ class PPOTrainer:
         )
         for update in range(self._start_update, self.config.num_updates + 1):
             batch = self._collect(episode_sampler, show_progress=show)
-            states, actions = batch["states"], batch["actions"]
+            states, masks, actions = batch["states"], batch["masks"], batch["actions"]
             old_log_probs, old_values = batch["log_probs"], batch["values"]
 
             targets = batch["returns"]
@@ -300,7 +308,9 @@ class PPOTrainer:
 
             for _ in range(max(1, int(self.config.ppo_update_epochs))):
                 for idx in torch.randperm(n, device=self.device).split(minibatch):
-                    log_probs, entropies, values = self.agent.evaluate_actions(states=states[idx], actions=actions[idx])
+                    log_probs, entropies, values = self.agent.evaluate_actions(
+                        states=states[idx], actions=actions[idx], masks=masks[idx]
+                    )
                     values = values.view(-1)
 
                     ratios = torch.exp(log_probs - old_log_probs[idx])
@@ -335,12 +345,12 @@ class PPOTrainer:
 
                 # Early stop on the KL between the data-collecting policy and the current one.
                 with torch.no_grad():
-                    new_log_probs, _, _ = self.agent.evaluate_actions(states=states, actions=actions)
+                    new_log_probs, _, _ = self.agent.evaluate_actions(states=states, actions=actions, masks=masks)
                     approx_kl = float((old_log_probs - new_log_probs).mean().item())
                 if approx_kl > self.config.target_kl:
                     break
 
-            action_fraction = torch.bincount(actions, minlength=len(SOLVER_NAMES)).float() / n
+            action_fraction = torch.bincount(actions, minlength=len(names)).float() / n
             update_log = {
                 "update": float(update),
                 "episodes": float(update * self.config.episodes_per_update),
@@ -356,9 +366,9 @@ class PPOTrainer:
                 "grad_norm": grad_norm_value,
                 "running_return_mean": float(self._running_return_mean),
                 "running_return_std": float(self._running_return_var**0.5),
-                **{f"frac_{name}": float(action_fraction[i]) for i, name in enumerate(SOLVER_NAMES)},
+                **{f"frac_{name}": float(action_fraction[i]) for i, name in enumerate(names)},
             }
-            fractions = " ".join(f"{short[name]} {float(action_fraction[i]):.2f}" for i, name in enumerate(SOLVER_NAMES))
+            fractions = " ".join(f"{name} {float(action_fraction[i]):.2f}" for i, name in enumerate(names))
             gain = update_log["psnr_gain"]
             gain_text = f"gain {gain:+.2f} dB" if not math.isnan(gain) else f"return {update_log['return']:+.3f}"
 

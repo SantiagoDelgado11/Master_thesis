@@ -67,72 +67,77 @@ Estimadores usados por todos los solvers (exactos para cualquier acoplamiento cu
 
 ## 4. Solvers (un paso $t \to t + \Delta t$)
 
-Los tres son adaptaciones a flow matching de DDNM, DPS y DiffPIR; no son las implementaciones de los
-artículos *Flower*, *FlowDPS* y *PnP-Flow*, aunque compartan nombre.
+El banco de acciones son cinco solvers publicados, cada uno en su propio archivo de `solvers/`, tal como
+aparecen en los artículos y en el código de sus autores. La matemática completa, las demostraciones
+y las diferencias entre artículo y código están en [`docs/solvers_matematica.md`](docs/solvers_matematica.md);
+aquí solo se resume el paso de cada uno, con $\mathbf{r} = \mathbf{y} - \mathbf{A}\hat{\mathbf{x}}_1$,
+$t' = t + \Delta t$ y $\nu_t^2 = \frac{(1-t)^2}{t^2 + (1-t)^2}$.
 
-Los solvers que re-interpolan usan $\mathbf{x}_{t+\Delta t} = (1 - t - \Delta t)\,\tilde{\mathbf{x}}_0 + (t + \Delta t)\,\tilde{\mathbf{x}}_1$.
-Con $\tilde{\mathbf{x}}_0 = \hat{\mathbf{x}}_0$ y $\tilde{\mathbf{x}}_1 = \hat{\mathbf{x}}_1$ esto es exactamente el paso de Euler
-$\mathbf{x}_t + \Delta t\, v_\theta$; con $\tilde{\mathbf{x}}_0 = \boldsymbol{\epsilon}$ es un re-ruido completo.
+| Acción | Solver | Paso | Parámetros |
+|---|---|---|---|
+| 0 | PnP-Flow (Martin et al., ICLR 2025) | $\mathbf{x}_{t'} = t'\left[\hat{\mathbf{x}}_1 + (1-t')^\alpha \mathbf{A}^\top\mathbf{r}\right] + (1-t')\,\boldsymbol{\epsilon}$ | $\alpha$ |
+| 1 | Flower (Pourya et al., ICLR 2026) | $\mathbf{x}_{t'} = t'\left[\hat{\mathbf{x}}_1 + \frac{\nu_t^2}{\nu_t^2 + \sigma_n^2}\mathbf{A}^\top\mathbf{r}\right] + (1-t')\,\boldsymbol{\epsilon}$ | $\gamma = 0$ (fijo) |
+| 2 | OT-ODE (Pokle et al., TMLR 2024) | $\mathbf{x}_{t'} = \mathbf{x} + \Delta t\left[v + \frac{1-t}{t}\,\mathbf{J}_t^\top \frac{\mathbf{A}^\top\mathbf{r}}{\nu_t^2 + \sigma_n^2}\right]$, $\ \mathbf{J}_t = \partial\hat{\mathbf{x}}_1/\partial\mathbf{x}$ | $t_0$ |
+| 3 | FIG (Yan et al., ICLR 2025), según el código publicado | $\mathbf{x}' = \mathbf{x} + \Delta t\,v$; $K$ veces $\mathbf{x}' \leftarrow \mathbf{x}' + c\,\frac{1-t}{t}\,\mathbf{A}^\top\frac{t'\mathbf{y} - \mathbf{A}\mathbf{x}'}{\lVert t'\mathbf{y} - \mathbf{A}\mathbf{x}'\rVert}$ | $c$, $K$ |
+| 4 | FlowChef (Patel et al., ICCV 2025) | $\mathbf{x}_{t'} = \mathbf{x} + \Delta t\,v + \frac{2s}{M}\,\mathbf{A}^\top\mathbf{r}$ | $s$ |
 
-### Acción 0 — FlowerNullSpace (análogo de DDNM)
+| Acción | Archivo | Clase |
+|---|---|---|
+| 0 | `solvers/pnpflow_solver.py` | `PnPFlow(model, steps, alpha=...)` |
+| 1 | `solvers/flower_solver.py` | `Flower(model, steps, gamma=0)` |
+| 2 | `solvers/otode_solver.py` | `OTODE(model, steps, t0=...)` |
+| 3 | `solvers/fig_solver.py` | `FIG(model, steps, c=..., K=...)` |
+| 4 | `solvers/flowchef_solver.py` | `FlowChef(model, steps, s=...)` |
 
-```math
-\tilde{\mathbf{x}}_1 = \mathbf{A}^{\dagger}\mathbf{y} + \left(\mathbf{I} - \mathbf{A}^{\dagger}\mathbf{A}\right)\hat{\mathbf{x}}_1
+Lo común (problema, estimadores, `check_operator`, clase base, `action_mask`, `run_fixed`) está en
+`solvers/base_flow_solver.py`; `solvers/literature_solvers.py` solo los reúne en un import y
+`solvers/solver_library.py` es el registro de acciones. Para usar un solver solo:
+
+```python
+from solvers import Flower, build_solver
+
+x = Flower(model, steps=50, gamma=0).reconstruct(y, operator, sigma_n=0.1)   # parámetros a mano
+x = build_solver("FIG", model, 50).reconstruct(y, operator, sigma_n=0.1)     # parámetros de configs/solvers.json
 ```
 
-```math
-\mathbf{x}_{t+\Delta t} = \left(1 - t - \Delta t\right)\left(\eta\,\boldsymbol{\epsilon} + \sqrt{1-\eta^2}\,\hat{\mathbf{x}}_0\right) + \left(t + \Delta t\right)\tilde{\mathbf{x}}_1,
-\qquad \boldsymbol{\epsilon} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})
-```
+- PnP-Flow y Flower renuevan el ruido en cada paso; OT-ODE, FIG y FlowChef son deterministas.
+- Solo Flower y OT-ODE usan $\sigma_n$ (`--measurement_noise_std`, en la escala $[-1, 1]$ de las imágenes).
+- OT-ODE no existe antes de $t_0$ (su peso diverge en $t = 0$): la acción se **enmascara** para $t < t_0$.
+  Usado solo, empieza en $\mathbf{x}_{t_0} = t_0\mathbf{A}^\top\mathbf{y} + (1-t_0)\,\mathbf{x}_0$.
+- Todas las formas cerradas dependen de $\mathbf{A}\mathbf{A}^\top = \mathbf{I}$; `check_operator` lo comprueba al
+  crear el entorno.
+- Los parámetros **no tienen valores por defecto en el código**: se leen de `configs/solvers.json`, que
+  escribe `tune_solvers.py` tras un barrido sobre imágenes de validación (sección 7). El archivo guarda
+  también el problema para el que se ajustaron ($N$, $\gamma$, $\sigma_n$); los scripts avisan si se usan
+  con otro. En particular $s$ de FlowChef depende de $M$, es decir, de $\gamma$.
+- Alternar solvers no está cubierto por la teoría de ningún artículo: cada paso es un algoritmo publicado y
+  la combinación es la aportación de la tesis.
 
-### Acción 1 — FlowDPS (análogo de DPS)
-
-```math
-\mathbf{x}_{t+\Delta t} = \mathbf{x}_t + \Delta t\, v_\theta(\mathbf{x}_t, t)
-- \zeta\,\Delta t\, \nabla_{\mathbf{x}_t} \left\lVert \mathbf{y} - \mathbf{A}\hat{\mathbf{x}}_1(\mathbf{x}_t) \right\rVert_2^2
-```
-
-$\zeta$ es una **tasa**: el tamaño por paso es $\zeta\,\Delta t$ (acotado a 0.45), de modo que la guía total no
-depende de $N$. La velocidad posterior exacta es
-$v(\mathbf{x},t \mid \mathbf{y}) = v(\mathbf{x},t) + \tfrac{1-t}{t}\nabla_{\mathbf{x}}\log p_t(\mathbf{y}\mid\mathbf{x})$;
-usar una tasa constante es la heurística habitual de DPS y hay que ajustarla
-(`evaluate_fixed_policies.py --flowdps_zeta 3 6 12.5`).
-
-### Acción 2 — PnPFlow (análogo de DiffPIR)
-
-Paso proximal de fidelidad, en forma cerrada porque $\mathbf{A}\mathbf{A}^\top = \mathbf{I}$:
-
-```math
-\tilde{\mathbf{x}}_1 = \arg\min_{\mathbf{x}} \left\lVert \mathbf{y} - \mathbf{A}\mathbf{x} \right\rVert_2^2 + \rho_t \left\lVert \mathbf{x} - \hat{\mathbf{x}}_1 \right\rVert_2^2
-= \hat{\mathbf{x}}_1 + \frac{\mathbf{A}^\top\left(\mathbf{y} - \mathbf{A}\hat{\mathbf{x}}_1\right)}{1 + \rho_t}
-```
-
-```math
-\rho_t = \frac{\lambda\, \sigma_n^2}{\sigma_t^2}, \qquad \sigma_t = \frac{1-t}{t}
-```
-
-```math
-\mathbf{x}_{t+\Delta t} = \left(1 - t - \Delta t\right)\left(\sqrt{1-\zeta}\,\hat{\mathbf{x}}_0 + \sqrt{\zeta}\,\boldsymbol{\epsilon}\right) + \left(t + \Delta t\right)\tilde{\mathbf{x}}_1
-```
-
-Sin ruido de medición ($\sigma_n = 0$) se tiene $\rho_t = 0$ y el prox es la misma proyección de
-FlowerNullSpace: las acciones 0 y 2 solo difieren en la fracción de ruido fresco ($\eta^2 = 1$ frente a
-$\zeta = 0.3$). Con $\sigma_n > 0$ (`--measurement_noise_std`) el prox deja de imponer consistencia exacta.
+El banco anterior (`FlowerNullSpace`, `FlowDPS`, `PnPFlow`: análogos de DDNM, DPS y DiffPIR) está en
+`legacy/` solo para poder reproducir resultados previos.
 
 ## 5. MDP y agente PPO
 
-En cada paso $k$ el agente elige $a_k \in \{0, 1, 2\}$ con la política $\pi_\phi(a_k \mid \mathbf{s}_k)$.
+En cada paso $k$ el agente elige $a_k \in \{0, \dots, 4\}$ con la política $\pi_\phi(a_k \mid \mathbf{s}_k)$.
 
-**Estimador común.** El estado y la calidad se calculan con el mismo estimador para las tres acciones:
+**Estimador común.** El estado y la calidad se calculan con el mismo estimador para las cinco acciones:
 
 ```math
 \hat{\mathbf{x}}_1^{(k)} = \mathbf{x}_k + (1 - t_k)\, v_\theta(\mathbf{x}_k, t_k), \qquad \hat{\mathbf{x}}_1^{(N)} = \mathbf{x}_N
 ```
 
-$v_\theta(\mathbf{x}_k, t_k)$ se evalúa una vez y se entrega al solver elegido (FlowDPS la vuelve a evaluar para
-obtener el gradiente).
+$v_\theta(\mathbf{x}_k, t_k)$ se evalúa una vez y se entrega al solver elegido (OT-ODE la vuelve a evaluar
+porque necesita el grafo para el producto vector-jacobiano).
 
-**Estado** $\mathbf{s}_k \in [-1, 1]^{13}$, sin acceso a la imagen real:
+**Máscara de acciones.** Junto con cada estado el entorno devuelve la máscara de las acciones permitidas
+en ese tiempo (hoy, OT-ODE prohibida si $t_k < t_0$). Los logits prohibidos se ponen a $-\infty$ antes
+de construir la distribución, y la misma máscara se usa al muestrear, al recalcular log-probabilidades y
+entropía en PPO y en el argmax de evaluación; se guarda en el buffer con cada transición.
+
+**Aleatoriedad.** Cada episodio tiene su propia semilla: un `torch.Generator` sortea el ruido de las
+mediciones y $\mathbf{x}_0$, y otro alimenta a los solvers que inyectan ruido.
+
+**Estado** $\mathbf{s}_k \in [-1, 1]^{15}$, sin acceso a la imagen real:
 
 | Componente | Definición |
 |---|---|
@@ -144,7 +149,7 @@ obtener el gradiente).
 | $s^{(6)}$ | fracción de píxeles de $\hat{\mathbf{x}}_1$ fuera de $[-1, 1]$ |
 | $s^{(7)}, s^{(8)}$ | cambio relativo y coseno respecto a $\hat{\mathbf{x}}_1^{(k-1)}$ |
 | $s^{(9)}$ | $2t_k - 1$ |
-| $s^{(10)}$–$s^{(12)}$ | acción previa en *one-hot* ($\pm 1$; ceros en $k = 0$) |
+| $s^{(10)}$–$s^{(14)}$ | acción previa en *one-hot* ($\pm 1$; ceros en $k = 0$) |
 
 **Recompensa** (`--reward_mode terminal`, por defecto). Con el potencial
 $\Phi(\mathbf{x}) = \left(w_p\,\mathrm{PSNR}(\mathbf{x})/10 + w_s\,\mathrm{SSIM}(\mathbf{x})\right)/(w_p + w_s)$:
@@ -153,9 +158,11 @@ $\Phi(\mathbf{x}) = \left(w_p\,\mathrm{PSNR}(\mathbf{x})/10 + w_s\,\mathrm{SSIM}
 r_k = 0 \ \ (k < N-1), \qquad r_{N-1} = \Phi(\mathbf{x}_N) - \Phi\left(\mathbf{x}_N^{\text{ref}}\right)
 ```
 
-donde $\mathbf{x}_N^{\text{ref}}$ es el resultado de aplicar siempre el solver de referencia
-(`--baseline_solver`, por defecto FlowerNullSpace) a las mismas mediciones. El retorno es la ganancia, en
-decenas de dB, sobre el solver fijo y no depende de la dificultad de la imagen.
+donde $\mathbf{x}_N^{\text{ref}}$ es el resultado del solver de referencia usado solo
+(`--baseline_solver`, por defecto Flower con $\gamma = 0$) con las mismas mediciones, el mismo
+$\mathbf{x}_0$ y la misma semilla de ruido que el episodio del agente: un agente que elige siempre Flower
+obtiene exactamente recompensa 0. El retorno es la ganancia, en decenas de dB, sobre el solver fijo y no
+depende de la dificultad de la imagen.
 
 La variante `dense`, $r_k = \Phi(\hat{\mathbf{x}}_1^{(k+1)}) - \Phi(\hat{\mathbf{x}}_1^{(k)})$, telescopa al mismo
 retorno, pero con un crítico que hace *bootstrapping* premia lo que mejora la estimación inmediata (re-ruido
@@ -174,8 +181,14 @@ parcial) sobre lo que da la mejor imagen final; se conserva solo para ablaciones
 \delta_k = r_k + \gamma V_\phi(\mathbf{s}_{k+1}) - V_\phi(\mathbf{s}_k)
 ```
 
-`best_agent.pt` se elige por el PSNR de la política determinista en un conjunto fijo de validación, que
-`run_training.py` compara contra los tres solvers fijos (`fixed_policy_baselines.json`).
+`best_agent.pt` se elige por el PSNR de la política determinista en un conjunto fijo de validación
+(imágenes del *split* de prueba de CIFAR-10 a partir del índice 9000; los resultados de prueba deben usar
+índices menores), que `run_training.py` compara contra los cinco solvers fijos
+(`fixed_policy_baselines.json`).
+
+Los checkpoints del agente guardan el nombre y los parámetros de cada solver (`solver_bank`). El código se
+niega a reanudar o a usar en inferencia un agente entrenado con otro banco; los checkpoints del banco
+anterior de tres acciones no son compatibles.
 
 ## 6. Mapeo de módulos
 
@@ -184,37 +197,44 @@ parcial) sobre lo que da la mejor imagen final; se conserva solo para ablaciones
 | `utils/ddpm.py` | `utils/flow_matching.py` |
 | `train_diff.py` | `train_flow.py` |
 | `solvers/base_diffusion_solver.py` | `solvers/base_flow_solver.py` |
-| `solvers/ddnm_solver.py` | `solvers/flower_nullspace_solver.py` |
-| `solvers/dps_solver.py` | `solvers/flowdps_solver.py` |
-| `solvers/diffpir_solver.py` | `solvers/pnpflow_solver.py` |
-| `algos/ddnm.py`, `dps.py`, `diffpir.py` | `algos/flower_nullspace.py`, `flowdps.py`, `pnpflow.py` |
+| `solvers/ddnm_solver.py`, `dps_solver.py`, `diffpir_solver.py` | `solvers/pnpflow_solver.py`, `flower_solver.py`, `otode_solver.py`, `fig_solver.py`, `flowchef_solver.py` (cinco solvers publicados; los análogos directos están en `legacy/solvers/`) |
+| `solvers/solver_library.py` | `solvers/solver_library.py` (registro único de acciones) + `configs/solvers.json` |
+| `algos/ddnm.py`, `dps.py`, `diffpir.py` | `algos/fixed_solver.py` (llama a `solver.step`; los anteriores están en `legacy/algos/`) |
 | `environment/diffusion_env.py` | `environment/flow_env.py` |
 | `guided_diffusion/`, `agents/` | copiados sin cambios |
 
 Reformulados respecto a la versión de difusión: `environment/flow_env.py`, `environment/state_builder.py`,
 `environment/reward.py` y `training/reinforce_trainer.py` (sección 5); `utils/SPC_model.py` y
-`utils/hadamard.py` (orden de filas, sección 1). Nuevos: `training/evaluation.py` y
-`evaluate_fixed_policies.py`.
+`utils/hadamard.py` (orden de filas, sección 1). Nuevos: `training/evaluation.py`,
+`evaluate_fixed_policies.py`, `tune_solvers.py`, `docs/solvers_matematica.md` y `tests/`.
 
 ## 7. Uso
 
 ```bash
+# 0. Pruebas (matemática de los solvers, entorno, máscara y buffer de PPO)
+python -m pytest tests
+
 # 1. Entrenar v_theta (cfm | otcfm | rf). Reflow: --fm_method rf --reflow_teacher <ckpt>
 python train_flow.py --fm_method otcfm --epochs 1000 --batch_size 64
 
-# 2. Medir los solvers fijos con varias semillas (referencia a superar) y ajustar zeta de FlowDPS
-python evaluate_fixed_policies.py --weights weights/<run>/checkpoints/latest.pth.tar \
-    --policies F D P "D>F@0.5" --flowdps_zeta 3 6 12.5
+# 2. Ajustar los parámetros de los solvers sobre validación y escribir configs/solvers.json
+#    (repetir si cambia v_theta, N, gamma o sigma_n)
+python tune_solvers.py --weights weights/<run>/checkpoints/latest.pth.tar --write_config
 
-# 3. Entrenar el agente PPO
+# 3. Medir políticas fijas con varias semillas (P, F, O, G, C o mezclas "F>O@0.5")
+python evaluate_fixed_policies.py --weights weights/<run>/checkpoints/latest.pth.tar
+
+# 4. Entrenar el agente PPO (carpeta nueva: weights/ppo_literature_solvers)
 python run_training.py --weights weights/<run>/checkpoints/latest.pth.tar
 
-# 4. Reconstruir una imagen / evaluar tasas de compresión
+# 5. Reconstruir una imagen / evaluar tasas de compresión
 python run_one_img.py --algo PPO --weights ...
 python evaluate_compression_ratios.py --weights ... --agent_weights ...
 ```
 
-El agente se entrena para un número de pasos, una tasa de compresión y un orden de filas concretos
-(`--flow_steps`, `--sampling_ratio`, `--hadamard_ordering`); úsalo en inferencia con los mismos valores.
+Valores por defecto del problema: $N = 50$, $\gamma = 0.5$, $\sigma_n = 0.1$. El agente y los parámetros de
+los solvers corresponden a un número de pasos, una tasa de compresión, un nivel de ruido y un orden de
+filas concretos (`--flow_steps`, `--sampling_ratio`, `--measurement_noise_std`, `--hadamard_ordering`);
+úsalos en inferencia con los mismos valores.
 
 W&B: autenticarse con `wandb login` o la variable `WANDB_API_KEY` (no se guardan claves en el código).

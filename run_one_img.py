@@ -13,19 +13,19 @@ from torchmetrics.image import PeakSignalNoiseRatio, StructuralSimilarityIndexMe
 from torchvision import transforms
 from torchvision.datasets import CIFAR10
 
-from algos.flowdps import FlowDPS
-from algos.flower_nullspace import FlowerNullSpace
-from algos.pnpflow import PnPFlow
+from algos.fixed_solver import FixedSolver
 from algos.ppo import PPO
+from solvers.solver_library import DEFAULT_SOLVER_CONFIG, SOLVER_NAMES, load_solver_config, tuning_mismatches
 from utils.SPC_model import SPCModel
 from utils.flow_matching import load_velocity_model
 from utils.ppo_utils import (
     DEFAULT_FLOW_STEPS,
     DEFAULT_FLOW_WEIGHTS,
-    DEFAULT_FLOWDPS_ZETA,
+    DEFAULT_MEASUREMENT_NOISE_STD,
     DEFAULT_POLICY_HIDDEN_DIM,
     DEFAULT_PPO_AGENT_WEIGHTS,
     DEFAULT_PPO_ALGO,
+    DEFAULT_SAMPLING_RATIO,
     freeze_module,
 )
 from utils.utils import set_seed
@@ -77,73 +77,34 @@ def main(opt):
 
     action_summary = None
 
-    if opt.algo == "FlowDPS":
-        diff = FlowDPS(
-            device=device,
-            img_size=opt.image_size,
-            noise_steps=opt.flow_steps,
-            channels=3,
-            zeta=opt.flowdps_zeta,
-            clip_denoised=False,
-        )
-        reconstruction = diff.sample(
-            model=ckpt,
-            y=y,
-            forward_pass=inverse_model.forward_pass,
-        )
-    elif opt.algo == "FlowerNullSpace":
-        diff = FlowerNullSpace(
-            device=device,
-            img_size=opt.image_size,
-            noise_steps=opt.flow_steps,
-            channels=3,
-            eta=opt.flower_eta,
-        )
-        reconstruction = diff.sample(
-            model=ckpt,
-            y=y,
-            forward_pass=inverse_model.forward_pass,
-            pseudo_inverse=inverse_model.pseudo_inverse,
-            ground_truth=GT,
-            track_metrics=opt.plot_metrics == "True",
-        )
-    elif opt.algo == "PnPFlow":
-        diff = PnPFlow(
-            device=device,
-            img_size=opt.image_size,
-            noise_steps=opt.flow_steps,
-            channels=3,
-            noise_level_img=opt.measurement_noise_std,
-            zeta=opt.pnpflow_zeta,
-            lambda_=opt.pnpflow_lambda,
-        )
-        reconstruction = diff.sample(
-            model=ckpt,
-            y=y,
-            forward_pass=inverse_model.forward_pass,
-            transpose_pass=inverse_model.transpose_pass,
-        )
+    solver_config = load_solver_config(opt.solver_config)
+    for mismatch in tuning_mismatches(
+        solver_config,
+        flow_steps=opt.flow_steps,
+        sampling_ratio=opt.sampling_ratio,
+        measurement_noise_std=opt.measurement_noise_std,
+        hadamard_ordering=opt.hadamard_ordering,
+        image_size=opt.image_size,
+    ):
+        print(f"WARNING: solver parameters not tuned for this problem ({mismatch}). Run tune_solvers.py --write_config.")
+
+    if opt.algo in SOLVER_NAMES:
+        diff = FixedSolver(ckpt, opt.algo, solver_config["solvers"], noise_steps=opt.flow_steps)
+        reconstruction = diff.sample(y=y, operator=inverse_model, sigma_n=opt.measurement_noise_std)
     elif opt.algo == DEFAULT_PPO_ALGO:
         diff = PPO(
             model=ckpt,
             agent_weights=opt.agent_weights,
             device=device,
-            img_size=opt.image_size,
+            solver_params=solver_config["solvers"],
             noise_steps=opt.flow_steps,
-            channels=3,
             hidden_dim=opt.policy_hidden_dim,
-            flower_eta=opt.flower_eta,
-            flowdps_zeta=opt.flowdps_zeta,
-            pnpflow_lambda=opt.pnpflow_lambda,
-            noise_level_img=opt.measurement_noise_std,
-            pnpflow_zeta=opt.pnpflow_zeta,
         )
         reconstruction, action_summary = diff.sample(
-            y=y,
-            operator=inverse_model,
+            y=y, operator=inverse_model, sigma_n=opt.measurement_noise_std
         )
     else:
-        raise ValueError("Invalid algorithm specified. Choose from 'FlowDPS', 'FlowerNullSpace', 'PnPFlow', or 'PPO'.")
+        raise ValueError(f"Invalid algorithm. Choose from {SOLVER_NAMES + [DEFAULT_PPO_ALGO]}.")
 
     SSIM = StructuralSimilarityIndexMeasure(data_range=1.0).to(device)
     PSNR = PeakSignalNoiseRatio(data_range=1.0).to(device)
@@ -240,35 +201,30 @@ if __name__ == "__main__":
     p.add_argument("--gpu_id", type=int, default=0)
     p.add_argument("--save_image", type=str, default="False", choices=["True", "False"])
     p.add_argument("--plot", type=str, default="True", choices=["True", "False"])
-    p.add_argument(
-        "--plot_metrics",
-        type=str,
-        default="False",
-        choices=["True", "False"],
-        help="Track PSNR/SSIM diagnostics during FlowerNullSpace sampling",
-    )
 
-    p.add_argument("--sampling_ratio", type=float, default=0.5)
+    p.add_argument("--sampling_ratio", type=float, default=DEFAULT_SAMPLING_RATIO)
     p.add_argument("--sampling_method", type=str, default="hadamard")
     p.add_argument("--hadamard_ordering", type=str, default="lowfreq", choices=["lowfreq", "natural"])
     p.add_argument(
         "--measurement_noise_std",
         type=float,
-        default=0.0,
-        help="Std of the Gaussian noise added to y; also the sigma_n used by the PnPFlow prox",
+        default=DEFAULT_MEASUREMENT_NOISE_STD,
+        help="Std sigma_n of the Gaussian noise added to y (images in [-1, 1]); Flower and OT-ODE use it",
     )
     p.add_argument(
         "--algo",
         type=str,
         default=DEFAULT_PPO_ALGO,
-        choices=["FlowDPS", "FlowerNullSpace", "PnPFlow", DEFAULT_PPO_ALGO],
+        choices=SOLVER_NAMES + [DEFAULT_PPO_ALGO],
     )
     p.add_argument("--flow_steps", type=int, default=DEFAULT_FLOW_STEPS, help="N, with dt = 1/N")
 
-    p.add_argument("--flower_eta", type=float, default=1.0)
-    p.add_argument("--flowdps_zeta", type=float, default=DEFAULT_FLOWDPS_ZETA, help="Guidance rate (step = zeta / N)")
-    p.add_argument("--pnpflow_lambda", type=float, default=1.0)
-    p.add_argument("--pnpflow_zeta", type=float, default=0.3)
+    p.add_argument(
+        "--solver_config",
+        type=str,
+        default=DEFAULT_SOLVER_CONFIG,
+        help="JSON file with the parameters of the five solvers (written by tune_solvers.py)",
+    )
     p.add_argument("--policy_hidden_dim", type=int, default=DEFAULT_POLICY_HIDDEN_DIM)
 
     p.add_argument(

@@ -96,7 +96,8 @@ def agent_lane(args, ready: dict[str, threading.Event], log_dir: Path) -> None:
         if not flow_finished(checkpoint, args.epochs):
             print(f"[pipeline] skip ppo_{method}: v_theta not finished", flush=True)
             continue
-        agent_dir = Path(args.weights_dir) / f"ppo_flow_solver_selector_{method}"
+        # New folder name: agents of the previous 3-solver bank are not compatible.
+        agent_dir = Path(args.weights_dir) / f"ppo_literature_solvers_{method}"
         done_marker = agent_dir / "DONE"
         if done_marker.exists():
             continue

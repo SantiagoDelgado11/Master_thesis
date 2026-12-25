@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import torch
 
-from solvers.base_flow_solver import BaseFlowStepSolver, FlowStepResult
+from legacy.solvers.base_flow_solver import BaseFlowStepSolver, FlowStepResult
 
 
 class FlowDPSSolver(BaseFlowStepSolver):

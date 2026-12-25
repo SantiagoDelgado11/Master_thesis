@@ -1,85 +1,47 @@
+"""PnP-Flow, action 0 of the bank (docs/solvers_matematica.md, section 3).
+
+Martin et al., "PnP-Flow: Plug-and-Play Image Restoration with Flow Matching", ICLR 2025
+(arXiv:2410.02423); step size as in the authors' code (annegnx/PnP-Flow).
+
+    from solvers.pnpflow_solver import PnPFlow
+    x = PnPFlow(model, steps=50, alpha=0.3).reconstruct(y, operator, sigma_n=0.1)
+"""
+
 from __future__ import annotations
 
 import torch
 
-from solvers.base_flow_solver import BaseFlowStepSolver, FlowStepResult
+from solvers.base_flow_solver import FlowSolver, Velocity, predict_x1, randn_like
 
 
-class PnPFlowSolver(BaseFlowStepSolver):
-    """Single forward flow step with a proximal data-fidelity update (DiffPIR ported to flow matching).
+class PnPFlow(FlowSolver):
+    """PnP-Flow (section 3), with the state reordered to x_t:
 
-    1. z = x1_hat = x_t + (1 - t) v_theta(x_t, t)
-    2. x1_prox = argmin_x ||y - A x||^2 + rho_t ||x - z||^2 = z + A^T (y - A z) / (1 + rho_t)
-       (closed form because A A^T = I)
-       rho_t = lambda * sigma_n^2 / sigma_t^2,  sigma_t = (1 - t) / t  (noise-to-signal ratio of x_t)
-       sigma_n = 0  =>  rho_t = 0: exact projection onto {A x = y}
-    3. x_{t+dt} = (1 - (t+dt)) x0_mix + (t+dt) x1_prox,
-       x0_mix = sqrt(1 - zeta) * x0_hat + sqrt(zeta) * eps,   x0_hat = x_t - t v_theta(x_t, t)
+        x_{t'} = t' [x1h + (1 - t')^alpha A^T (y - A x1h)] + (1 - t') eps.
+
+    The step size is the one of the authors' code: sigma_n cancels, so the solver does not use it.
+    One noise realisation per step (the authors average 5). Last step: returns x1h.
     """
 
     name = "PnPFlow"
+    letter = "P"
+    param_names = ("alpha",)
+    stochastic = True
 
-    def __init__(
-        self,
-        model: torch.nn.Module,
-        device: str | torch.device,
-        steps: int = 1000,
-        img_size: int = 32,
-        channels: int = 3,
-        lambda_: float = 1.0,
-        noise_level_img: float = 0.0,
-        clip_denoised: bool = False,
-        zeta: float = 0.3,
-    ) -> None:
-        super().__init__(
-            model=model,
-            device=device,
-            steps=steps,
-            img_size=img_size,
-            channels=channels,
-            clip_denoised=clip_denoised,
-        )
-        self.lambda_ = float(lambda_)
-        self.noise_level_img = float(noise_level_img)
-        self.zeta = float(zeta)
+    def __init__(self, velocity: Velocity, steps: int, *, alpha: float) -> None:
+        super().__init__(velocity, steps)
+        if not 0.0 < float(alpha) <= 1.0:
+            raise ValueError("PnPFlow: alpha must be in (0, 1].")
+        self.alpha = float(alpha)
 
-    def _rho(self, t: float) -> float:
-        # Noiseless measurements: the prox is the exact projection onto {A x = y} (rho = 0).
-        if self.noise_level_img <= 0.0:
-            return 0.0
-        sigma_t = (1.0 - t) / max(t, 1e-8)
-        return self.lambda_ * (self.noise_level_img**2) / max(sigma_t**2, 1e-8)
-
-    def step(
-        self,
-        x_t: torch.Tensor,
-        timestep: int,
-        y: torch.Tensor,
-        H,
-        velocity: torch.Tensor | None = None,
-    ) -> FlowStepResult:
-        t = self._time(timestep)
-        t_next = self._next_time(timestep)
-
+    def step(self, x, k, problem, v=None, generator=None):
+        self._check_step(k)
+        t, t_next = self.time(k), self.next_time(k)
         with torch.no_grad():
-            if velocity is None:
-                velocity = self._velocity(x_t, t)
-            z = self._predict_x1(x_t, t, velocity).detach()
-
-            rho_t = self._rho(t)
-            # A A^T = I  =>  (A^T A + rho I)^{-1}(A^T y + rho z) = z + A^T (y - A z) / (1 + rho)
-            x1 = z + H.transpose_pass(y - H.forward_pass(z)) / (1.0 + rho_t)
-
-            if t_next >= 1.0:
-                x_next = x1
-            else:
-                x0_t = self._predict_x0(x_t, t, velocity)
-                x0_mix = max(0.0, 1.0 - self.zeta) ** 0.5 * x0_t + max(0.0, self.zeta) ** 0.5 * torch.randn_like(x_t)
-                x_next = self._interpolate(x1, x0_mix, t_next)
-
-        return FlowStepResult(
-            x_next=x_next.detach(),
-            x1_estimate=self._clamp_estimate(x1.detach()),
-            info={"rho_t": float(rho_t)},
-            velocity=velocity.detach(),
-        )
+            if v is None:
+                v = self.velocity(x, t)
+            x1 = predict_x1(x, t, v)
+            if self.is_last(k):
+                return x1
+            z = x1 + (1.0 - t_next) ** self.alpha * problem.At(problem.y - problem.A(x1))
+            return t_next * z + (1.0 - t_next) * randn_like(x, generator)

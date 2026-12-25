@@ -1,0 +1,43 @@
+{
+  "comment": "Written by tune_solvers.py. Parameters of the bank of solvers; the code has no defaults.",
+  "tuned_for": {
+    "weights": "weights/fm_cfm_e_200_bs_64_lr_0.0003_seed_2_img_32_gpu_0_c_3_si_20/checkpoints/latest.pth.tar",
+    "flow_steps": 50,
+    "sampling_ratio": 0.5,
+    "measurement_noise_std": 0.1,
+    "hadamard_ordering": "lowfreq",
+    "image_size": 32,
+    "measurements_per_image": 1536,
+    "validation": {
+      "split": "CIFAR-10 test",
+      "start_idx": 9000,
+      "num_images": 128,
+      "num_seeds": 1
+    }
+  },
+  "validation_psnr_db": {
+    "PnPFlow": 30.6588,
+    "Flower": 30.7341,
+    "OTODE": 28.4257,
+    "FIG": 31.3333,
+    "FlowChef": 26.692
+  },
+  "solvers": {
+    "PnPFlow": {
+      "alpha": 0.3
+    },
+    "Flower": {
+      "gamma": 0
+    },
+    "OTODE": {
+      "t0": 0.4
+    },
+    "FIG": {
+      "c": 3.0,
+      "K": 1
+    },
+    "FlowChef": {
+      "s": 60.0
+    }
+  }
+}
