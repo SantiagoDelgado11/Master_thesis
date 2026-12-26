@@ -13,7 +13,6 @@ from agents.policy_network import PolicyNetwork
 class AgentStep:
     action: int
     log_prob: torch.Tensor
-    entropy: torch.Tensor
     value: torch.Tensor
 
 
@@ -37,7 +36,6 @@ class PPOAgent(nn.Module):
         super().__init__()
         self.network = PolicyNetwork(state_dim=state_dim, action_dim=action_dim, hidden_dim=hidden_dim)
 
-        self.action_dim = int(action_dim)
         self.value_coef = float(value_coef)
         self.entropy_coef = float(entropy_coef)
         self.logit_temperature = max(float(logit_temperature), 1e-3)
@@ -56,16 +54,8 @@ class PPOAgent(nn.Module):
 
     def select_action(self, state: torch.Tensor, mask: torch.Tensor, deterministic: bool = False) -> AgentStep:
         dist, value = self._distribution(state, mask)
-        if deterministic:
-            action = torch.argmax(dist.logits, dim=-1)
-        else:
-            action = dist.sample()
-        return AgentStep(
-            action=int(action.item()),
-            log_prob=dist.log_prob(action),
-            entropy=dist.entropy(),
-            value=value,
-        )
+        action = torch.argmax(dist.logits, dim=-1) if deterministic else dist.sample()
+        return AgentStep(action=int(action.item()), log_prob=dist.log_prob(action), value=value)
 
     def evaluate_actions(
         self,
@@ -74,9 +64,4 @@ class PPOAgent(nn.Module):
         masks: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         dist, values = self._distribution(states, masks)
-        log_probs = dist.log_prob(actions)
-        entropy = dist.entropy()
-        return log_probs, entropy, values
-
-
-ReinforceAgent = PPOAgent
+        return dist.log_prob(actions), dist.entropy(), values

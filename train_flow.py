@@ -1,11 +1,16 @@
-from utils.utils import save_images, save_metrics, AverageMeter, set_seed
-import wandb
-from torchvision import transforms
-import os
-import torch
-from tqdm import tqdm
-from torch import optim
 import logging
+import os
+
+import torch
+from torch import optim
+from torch.utils.data import DataLoader, TensorDataset
+from tqdm import tqdm
+
+from utils.utils import AverageMeter, save_checkpoint, save_images, save_metrics, set_seed  # patches torchvision
+
+from torchvision import transforms
+from torchvision.datasets import CIFAR10
+
 from utils.flow_matching import (
     DEFAULT_UNET,
     FM_METHODS,
@@ -14,9 +19,6 @@ from utils.flow_matching import (
     checkpoint_unet_config,
     load_velocity_model,
 )
-from utils.utils import save_checkpoint
-from torchvision.datasets import CIFAR10
-from torch.utils.data import DataLoader, TensorDataset
 
 
 def build_path_name(args) -> str:
@@ -68,6 +70,8 @@ def train(args):
     logging.info(f"Starting flow matching training with parameters: {args}")
 
     if args.use_wandb:
+        import wandb  # only when asked for: importing it takes seconds
+
         # Authenticate beforehand with `wandb login` or the WANDB_API_KEY environment variable.
         wandb.init(project=args.project_name, name=path_name, config=vars(args))
 
@@ -141,11 +145,10 @@ def train(args):
         model.train()
         train_loss = AverageMeter()
         # disable=None hides the bar when the output is redirected to a file (e.g. run_pipeline.py logs).
-        data_loop_train = tqdm(enumerate(train_loader), total=len(train_loader), colour="red", disable=None)
+        data_loop_train = tqdm(train_loader, colour="red", disable=None)
 
-        for _, train_data in data_loop_train:
-            images = train_data[0]
-            images = images.to(device)
+        for train_data in data_loop_train:
+            images = train_data[0].to(device)
 
             x0 = None
             if args.reflow_pairs:
@@ -179,17 +182,16 @@ def train(args):
             "rng_state": torch.get_rng_state(),
             "args": vars(args),
         }
-        latest_checkpoint = os.path.join(checkpoint_dir, "latest.pth.tar")
-        save_checkpoint(checkpoint_state, latest_checkpoint)
+        save_checkpoint(checkpoint_state, os.path.join(checkpoint_dir, "latest.pth.tar"))
 
         sampled_image_for_log = None
-        if (epoch) % args.save_img == 0:
+        if epoch % args.save_img == 0:
             # Preview with the EMA weights, then restore the training weights.
             train_state = {k: v.clone() for k, v in model.net.state_dict().items()}
             model.net.load_state_dict(ema_state)
             sampled_images = flow.sample(model, n=1)
             model.net.load_state_dict(train_state)
-            sampled_images = ((sampled_images.clamp(-1, 1) + 1) / 2)
+            sampled_images = (sampled_images.clamp(-1, 1) + 1) / 2
             sampled_grid = save_images(sampled_images, f"{images_path}/epoch_{epoch}_sampled.png")
             sampled_image_for_log = wandb.Image(sampled_grid) if args.use_wandb else None
 

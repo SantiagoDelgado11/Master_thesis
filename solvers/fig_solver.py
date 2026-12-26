@@ -47,9 +47,10 @@ class FIG(FlowSolver):
             if k in (0, 1) or self.is_last(k):
                 return x_next
             weight = self.c * (1.0 - t) / t
+            target = t_next * problem.y
+            image_dims = tuple(range(1, target.ndim))
             for _ in range(self.K):
-                residual = t_next * problem.y - problem.A(x_next)
-                norm = torch.linalg.vector_norm(residual.flatten(1), dim=1)
-                norm = norm.reshape(-1, *([1] * (residual.ndim - 1)))
+                residual = target - problem.A(x_next)
+                norm = torch.linalg.vector_norm(residual, dim=image_dims, keepdim=True)
                 x_next = x_next + weight * problem.At(residual / norm)
             return x_next

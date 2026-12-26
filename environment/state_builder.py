@@ -14,8 +14,8 @@ class StateBuilder:
     None of them needs the ground truth, so the same code runs at training and at inference.
     """
 
-    def __init__(self, action_count: int, args=None) -> None:
-        self.eps = float(getattr(args, "eps", 1e-8))
+    def __init__(self, action_count: int, eps: float = 1e-8) -> None:
+        self.eps = float(eps)
         self.action_count = int(action_count)
         self.state_dim = 10 + self.action_count
 
@@ -41,8 +41,8 @@ class StateBuilder:
         device = x1_hat.device
 
         # Data residual of the estimate, relative to the measurement energy.
-        residual = H.forward_pass(x1_hat) - y
-        residual_ratio = residual.square().sum() / (y.square().sum() + eps)
+        measured = H.forward_pass(x1_hat)  # A x1_hat, used twice
+        residual_ratio = (measured - y).square().sum() / (y.square().sum() + eps)
         if previous_residual_ratio is None:
             residual_trend = torch.tensor(0.0, device=device)
         else:
@@ -51,7 +51,7 @@ class StateBuilder:
             )
 
         # A^T A x1_hat is the part of the estimate fixed by the data; the rest comes from the prior.
-        range_part = H.transpose_pass(H.forward_pass(x1_hat))
+        range_part = H.transpose_pass(measured)
         null_fraction = (x1_hat - range_part).square().sum() / (x1_hat.square().sum() + eps)
         saturation = (x1_hat.abs() > 1.0).float().mean()
 

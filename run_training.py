@@ -11,8 +11,6 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-import wandb
-
 from utils.torchvision_compat import patch_torchvision_fake_registration
 
 patch_torchvision_fake_registration()
@@ -61,6 +59,8 @@ def set_seed(seed: int) -> None:
 def setup_wandb(args):
     if not args.use_wandb:
         return None
+
+    import wandb  # only when asked for: importing it takes seconds
 
     # Authenticate beforehand with `wandb login` or the WANDB_API_KEY environment variable.
     return wandb.init(project=args.project_name, name=args.name, config=vars(args))
@@ -290,11 +290,11 @@ def train(args) -> None:
 
     if wandb_run is not None:
         for update_log in logs:
-            wandb.log(
+            wandb_run.log(
                 {key: value for key, value in update_log.items() if not math.isnan(value)},
                 step=int(update_log["update"]),
             )
-        wandb.log({f"baseline/{name}_psnr": result["psnr"] for name, result in baselines.items()})
+        wandb_run.log({f"baseline/{name}_psnr": result["psnr"] for name, result in baselines.items()})
         wandb_run.finish()
 
     say("=" * 78)
@@ -406,10 +406,5 @@ def parse_args():
     return parser.parse_args()
 
 
-def main():
-    args = parse_args()
-    train(args)
-
-
 if __name__ == "__main__":
-    main()
+    train(parse_args())

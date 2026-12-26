@@ -105,7 +105,9 @@ class FlowSolver:
     letter = "?"
     param_names: tuple[str, ...] = ()
     stochastic = False  # draws fresh noise from ``generator``
-    network_evaluations = 1
+    # True if ``step`` starts at k = 0 from x_0 and uses the ``v`` it is given: the trajectory can
+    # then share its network evaluations with another one (FlowSolverEnv batches the two).
+    reuses_velocity = True
 
     def __init__(self, velocity: Velocity, steps: int) -> None:
         if int(steps) < 1:

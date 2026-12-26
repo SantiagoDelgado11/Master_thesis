@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import os
 import tarfile
 from collections import defaultdict
 from pathlib import Path
@@ -62,7 +61,7 @@ def build_backbone(weights_path: str, image_size: int, device: torch.device) -> 
 
 
 def load_cifar10(data_root: str, output_dir: Path, download_data: bool):
-    transform = transforms.Compose([transforms.ToTensor()])
+    transform = transforms.ToTensor()
     try:
         return CIFAR10(root=data_root, train=False, download=download_data, transform=transform)
     except RuntimeError as exc:
@@ -88,12 +87,10 @@ def read_completed(csv_path: Path) -> set[tuple[int, float, str]]:
     if not csv_path.exists():
         return set()
 
-    completed = set()
     with csv_path.open("r", newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            completed.add((int(row["idx"]), round(float(row["compression_ratio"]), 6), row["method"]))
-    return completed
+        return {
+            (int(row["idx"]), round(float(row["compression_ratio"]), 6), row["method"]) for row in csv.DictReader(f)
+        }
 
 
 def append_row(csv_path: Path, row: dict) -> None:
@@ -106,15 +103,11 @@ def append_row(csv_path: Path, row: dict) -> None:
         writer.writerow(row)
 
 
-def load_rows(csv_path: Path) -> list[dict]:
-    if not csv_path.exists():
-        return []
-    with csv_path.open("r", newline="", encoding="utf-8") as f:
-        return list(csv.DictReader(f))
-
-
 def write_summary(csv_path: Path, summary_path: Path) -> None:
-    rows = load_rows(csv_path)
+    rows: list[dict] = []
+    if csv_path.exists():
+        with csv_path.open("r", newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
     groups: dict[tuple[float, str, str], list[dict]] = defaultdict(list)
     for row in rows:
         key = (float(row["compression_ratio"]), row["method"], row["method_label"])
@@ -164,22 +157,19 @@ def write_summary(csv_path: Path, summary_path: Path) -> None:
     summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def run_method(opt, method: str, model, operator, y, gt, device: torch.device) -> tuple[torch.Tensor, dict | None]:
+def build_method(opt, method: str, model, solver_params: dict, device: torch.device):
+    """Sampler of one method. Built once per run: it does not depend on the image or on the ratio."""
     if method in SOLVER_NAMES:
-        diff = FixedSolver(model, method, opt.solver_params, noise_steps=opt.flow_steps)
-        return diff.sample(y=y, operator=operator, sigma_n=opt.measurement_noise_std), None
-
+        return FixedSolver(model, method, solver_params, noise_steps=opt.flow_steps)
     if method == DEFAULT_PPO_ALGO:
-        diff = PPO(
+        return PPO(
             model=model,
             agent_weights=opt.agent_weights,
             device=device,
-            solver_params=opt.solver_params,
+            solver_params=solver_params,
             noise_steps=opt.flow_steps,
             hidden_dim=opt.policy_hidden_dim,
         )
-        return diff.sample(y=y, operator=operator, sigma_n=opt.measurement_noise_std)
-
     raise ValueError(f"Unknown method: {method}")
 
 
@@ -260,7 +250,7 @@ def main(opt) -> None:
     figure_indices = set(opt.figure_indices)
 
     solver_config = load_solver_config(opt.solver_config)
-    opt.solver_params = solver_config["solvers"]
+    samplers = {method: build_method(opt, method, model, solver_config["solvers"], device) for method in opt.methods}
 
     for ratio in opt.ratios:
         operator = SPCModel(
@@ -295,7 +285,9 @@ def main(opt) -> None:
 
                 print(f"Running idx={idx} ratio={ratio:.2f} method={method}")
                 set_seed(opt.seed + idx)
-                reconstruction, action_summary = run_method(opt, method, model, operator, y, gt, device)
+                result = samplers[method].sample(y=y, operator=operator, sigma_n=opt.measurement_noise_std)
+                # The agent also returns the solvers it chose.
+                reconstruction, action_summary = result if isinstance(result, tuple) else (result, None)
                 metric_values = evaluate_reconstruction(reconstruction, gt, operator, y, psnr_metric, ssim_metric)
 
                 append_row(
@@ -317,15 +309,11 @@ def main(opt) -> None:
                 if action_summary:
                     print(f"PPO solver counts: {action_summary['counts']}")
 
-                del reconstruction
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-
             if idx in figure_indices and figure_recons:
                 save_figure(
                     output_dir / "figures" / f"idx_{idx}_ratio_{ratio:.2f}.png",
-                    gt.detach().cpu(),
-                    x_estimate.detach().cpu(),
+                    gt.cpu(),
+                    x_estimate.cpu(),
                     figure_recons,
                     figure_metrics,
                 )

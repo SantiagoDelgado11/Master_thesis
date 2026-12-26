@@ -48,43 +48,38 @@ class PPO:
         """Same loop as FlowSolverEnv (same estimator, same state, same mask), without ground truth."""
         y = y.to(self.device)
         problem = LinearProblem(A=operator.forward_pass, At=operator.transpose_pass, y=y, sigma_n=sigma_n)
-        image_shape = operator.transpose_pass(y).shape
-        check_operator(operator.forward_pass, operator.transpose_pass, image_shape, device=self.device)
+        back_projection = operator.transpose_pass(y)
+        check_operator(operator.forward_pass, operator.transpose_pass, back_projection.shape, device=self.device)
         if generator is None:
             seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
             generator = torch.Generator(device=self.device).manual_seed(seed)
-        x_t = randn_like(torch.empty(image_shape, device=self.device), generator)
+        x_t = randn_like(back_projection, generator)
 
         previous_x1_hat, residual_ratio, previous_action = None, None, None
         actions: list[int] = []
 
-        for timestep in range(self.noise_steps):
-            t = flow_time(timestep, self.noise_steps)
-            with torch.no_grad():
+        with torch.no_grad():  # OT-ODE re-enables gradients inside its own step
+            for timestep in range(self.noise_steps):
+                t = flow_time(timestep, self.noise_steps)
                 velocity = self.model(x_t, t)
-            x1_hat = x_t + (1.0 - t) * velocity
+                x1_hat = x_t + (1.0 - t) * velocity
 
-            state, residual_ratio = self.state_builder.build(
-                y=y,
-                H=operator,
-                velocity=velocity,
-                x1_hat=x1_hat,
-                previous_x1_hat=previous_x1_hat,
-                previous_residual_ratio=residual_ratio,
-                flow_time=t,
-                previous_action=previous_action,
-            )
-            mask = self.solver_library.action_mask(t).to(self.device)
-            with torch.no_grad():
-                action = self.agent.select_action(
-                    state.unsqueeze(0), mask.unsqueeze(0), deterministic=True
-                ).action
+                state, residual_ratio = self.state_builder.build(
+                    y=y,
+                    H=operator,
+                    velocity=velocity,
+                    x1_hat=x1_hat,
+                    previous_x1_hat=previous_x1_hat,
+                    previous_residual_ratio=residual_ratio,
+                    flow_time=t,
+                    previous_action=previous_action,
+                )
+                mask = self.solver_library.action_mask(t).to(self.device)
+                action = self.agent.select_action(state.unsqueeze(0), mask.unsqueeze(0), deterministic=True).action
 
-            x_t = self.solver_library.step(
-                action, x_t, timestep, problem, v=velocity, generator=generator
-            ).detach()
-            previous_x1_hat, previous_action = x1_hat, action
-            actions.append(action)
+                x_t = self.solver_library.step(action, x_t, timestep, problem, v=velocity, generator=generator)
+                previous_x1_hat, previous_action = x1_hat, action
+                actions.append(action)
 
         solvers = [self.solver_library.get_solver(a).name for a in actions]
         return x_t, {"actions": actions, "solvers": solvers, "counts": dict(Counter(solvers))}

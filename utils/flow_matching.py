@@ -48,11 +48,12 @@ class VelocityField(nn.Module):
         self.time_scale = float(time_scale)
 
     def forward(self, x: torch.Tensor, t: torch.Tensor | float) -> torch.Tensor:
-        if not torch.is_tensor(t):
+        if torch.is_tensor(t):
+            t = t.to(device=x.device, dtype=torch.float32).reshape(-1)
+            if t.numel() == 1:
+                t = t.expand(x.shape[0])
+        else:
             t = torch.full((x.shape[0],), float(t), dtype=torch.float32, device=x.device)
-        t = t.to(device=x.device, dtype=torch.float32).reshape(-1)
-        if t.numel() == 1 and x.shape[0] > 1:
-            t = t.expand(x.shape[0])
         return self.net(x, t * self.time_scale)
 
 

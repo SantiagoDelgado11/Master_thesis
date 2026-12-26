@@ -29,7 +29,7 @@ class OTODE(FlowSolver):
     name = "OTODE"
     letter = "O"
     param_names = ("t0",)
-    network_evaluations = 2  # one evaluation plus one back-propagation
+    reuses_velocity = False  # needs its own evaluation, with the autograd graph, and starts at t0
 
     def __init__(self, velocity: Velocity, steps: int, *, t0: float) -> None:
         super().__init__(velocity, steps)

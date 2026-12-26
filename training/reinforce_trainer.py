@@ -16,8 +16,8 @@ from tqdm import tqdm
 from agents.agent import PPOAgent
 from environment.flow_env import EpisodeSample, FlowSolverEnv
 from environment.reward import ssim_value
-from training.rollout import rollout_episode
 from solvers.solver_library import check_agent_solvers
+from training.rollout import rollout_episode
 from utils.ppo_utils import DEFAULT_PPO_CHECKPOINT_DIR
 
 
@@ -183,26 +183,17 @@ class PPOTrainer:
         normalized = (returns - self._running_return_mean) / denom
         return torch.clamp(normalized, -self.config.max_abs_advantage, self.config.max_abs_advantage)
 
-    def _compute_gae(
-        self,
-        rewards: torch.Tensor,
-        values: torch.Tensor,
-        dones: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """GAE over one episode: delta_t = r_t + gamma V(s_{t+1}) - V(s_t), V(terminal) = 0."""
-        advantages = torch.zeros_like(rewards)
-        gae = torch.tensor(0.0, dtype=torch.float32, device=rewards.device)
-        next_value = torch.tensor(0.0, dtype=torch.float32, device=rewards.device)
-
-        for t in reversed(range(rewards.shape[0])):
-            not_done = 1.0 - dones[t]
-            delta = rewards[t] + self.config.gamma * next_value * not_done - values[t]
-            gae = delta + self.config.gamma * self.config.gae_lambda * not_done * gae
+    def _compute_gae(self, rewards: list[float], values: list[float]) -> list[float]:
+        """GAE advantages of one full episode: delta_t = r_t + gamma V(s_{t+1}) - V(s_t), with
+        V = 0 after the last step. Plain Python floats: an episode is a few dozen scalars."""
+        gamma, decay = self.config.gamma, self.config.gamma * self.config.gae_lambda
+        advantages = [0.0] * len(rewards)
+        gae = next_value = 0.0
+        for t in reversed(range(len(rewards))):
+            gae = rewards[t] + gamma * next_value - values[t] + decay * gae
             advantages[t] = gae
             next_value = values[t]
-
-        returns = advantages + values
-        return advantages, returns
+        return advantages
 
     def _collect(self, episode_sampler: Callable[[], EpisodeSample], show_progress: bool) -> dict:
         """Roll out `episodes_per_update` episodes; GAE is computed separately for each one."""
@@ -220,28 +211,26 @@ class PPOTrainer:
             disable=not show_progress,
         )
         for _ in episodes:
-            trajectory, info = rollout_episode(
-                env=self.env, agent=self.agent, sample=episode_sampler(), device=self.device
-            )
-            rewards = torch.tensor(trajectory.rewards, dtype=torch.float32, device=self.device)
-            dones = torch.tensor(trajectory.dones, dtype=torch.float32, device=self.device)
-            values = torch.stack(trajectory.values).to(self.device).view(-1).detach()
+            trajectory, info = rollout_episode(self.env, self.agent, episode_sampler())
+            values = torch.stack(trajectory.values)
 
             # The critic predicts returns in the normalized scale it is trained on, so its
             # values are mapped back to the raw reward scale before being mixed with rewards.
-            values_for_gae = values
+            raw_values = values
             if self.config.normalize_returns and self._return_stats_initialized:
-                values_for_gae = values * return_std + self._running_return_mean
-            advantages, returns = self._compute_gae(rewards=rewards, values=values_for_gae, dones=dones)
+                raw_values = values * return_std + self._running_return_mean
+            advantages = torch.tensor(
+                self._compute_gae(trajectory.rewards, raw_values.tolist()), dtype=torch.float32, device=self.device
+            )
 
-            batch["states"].append(torch.stack(trajectory.states).to(self.device))
-            batch["masks"].append(torch.stack(trajectory.masks).to(self.device))
+            batch["states"].append(torch.stack(trajectory.states))
+            batch["masks"].append(torch.stack(trajectory.masks))
             batch["actions"].append(torch.tensor(trajectory.actions, dtype=torch.long, device=self.device))
-            batch["log_probs"].append(torch.stack(trajectory.log_probs).to(self.device).view(-1).detach())
+            batch["log_probs"].append(torch.stack(trajectory.log_probs))
             batch["values"].append(values)
-            batch["advantages"].append(advantages.detach())
-            batch["returns"].append(returns.detach())
-            episode_returns.append(float(rewards.sum().item()))
+            batch["advantages"].append(advantages)
+            batch["returns"].append(advantages + raw_values)
+            episode_returns.append(sum(trajectory.rewards))
             final_psnr.append(float(info["psnr"]))
             final_ssim.append(ssim_value(self.env.x_current, self.env.x_true))
             psnr_gain.append(float(info["psnr_gain"]))
@@ -311,23 +300,23 @@ class PPOTrainer:
                     log_probs, entropies, values = self.agent.evaluate_actions(
                         states=states[idx], actions=actions[idx], masks=masks[idx]
                     )
-                    values = values.view(-1)
+                    batch_advantages, batch_old_values, batch_targets = advantages[idx], old_values[idx], targets[idx]
 
                     ratios = torch.exp(log_probs - old_log_probs[idx])
                     clipped_ratios = torch.clamp(
                         ratios, 1.0 - self.config.ppo_clip_eps, 1.0 + self.config.ppo_clip_eps
                     )
-                    policy_loss = -torch.min(ratios * advantages[idx], clipped_ratios * advantages[idx]).mean()
+                    policy_loss = -torch.min(ratios * batch_advantages, clipped_ratios * batch_advantages).mean()
 
                     # Value clipping: element-wise max of the clipped / unclipped losses, then the mean.
-                    values_clipped = old_values[idx] + torch.clamp(
-                        values - old_values[idx], -self.config.ppo_value_clip_eps, self.config.ppo_value_clip_eps
+                    values_clipped = batch_old_values + torch.clamp(
+                        values - batch_old_values, -self.config.ppo_value_clip_eps, self.config.ppo_value_clip_eps
                     )
                     loss_unclipped = F.smooth_l1_loss(
-                        values, targets[idx], beta=self.config.huber_beta, reduction="none"
+                        values, batch_targets, beta=self.config.huber_beta, reduction="none"
                     )
                     loss_clipped = F.smooth_l1_loss(
-                        values_clipped, targets[idx], beta=self.config.huber_beta, reduction="none"
+                        values_clipped, batch_targets, beta=self.config.huber_beta, reduction="none"
                     )
                     value_loss = torch.max(loss_unclipped, loss_clipped).mean()
 

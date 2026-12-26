@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -19,44 +21,35 @@ def forward_spc(x: torch.Tensor, H: torch.Tensor) -> torch.Tensor:
     Returns:
         torch.Tensor: Output measurement tensor of size (B, S, L).
     """
-    B, L, M, N = x.size()
-    x = x.contiguous().view(B, L, M * N)
-    x = x.permute(0, 2, 1)
-
-    # measurement
-    H = H.unsqueeze(0).repeat(B, 1, 1)
-    y = torch.bmm(H, x)
-    return y
+    B, L, M, N = x.shape
+    # y[b, :, l] = H x[b, l]: one matrix product for the whole batch, without copying H per image.
+    return torch.matmul(x.reshape(B, L, M * N), H.t()).transpose(1, 2)
 
 
-def backward_spc(y: torch.Tensor, H: torch.Tensor, pinv=False) -> torch.Tensor:
+def backward_spc(y: torch.Tensor, H: torch.Tensor) -> torch.Tensor:
     r"""
 
-    Inverse operation to reconstruct the image from measurements.
+    Adjoint operation: back-projection of the measurements with H^T.
 
     For more information refer to: Optimized Sensing Matrix for Single Pixel Multi-Resolution Compressive Spectral Imaging  10.1109/TIP.2020.2971150
 
     Args:
         y (torch.Tensor): Measurement tensor of size (B, S, L).
         H (torch.Tensor): Measurement matrix of size (S, M*N).
-        pinv (bool): Boolean, if True the pseudo-inverse of H is used, otherwise the transpose of H is used, defaults to False.
     Returns:
-        torch.Tensor: Reconstructed image tensor of size (B, L, M, N).
+        torch.Tensor: Image tensor of size (B, L, M, N).
     """
-
-    Hinv = torch.pinverse(H) if pinv else torch.transpose(H, 0, 1)
-    Hinv = Hinv.unsqueeze(0).repeat(y.shape[0], 1, 1)
-
-    x = torch.bmm(Hinv, y)
-    x = x.permute(0, 2, 1)
-    b, c, hw = x.size()
-    h = int(np.sqrt(hw))
-    x = x.reshape(b, c, h, h)
-    return x
+    x = torch.matmul(y.transpose(1, 2), H)  # x[b, l] = H^T y[b, :, l]
+    b, c, hw = x.shape
+    h = math.isqrt(hw)
+    return x.reshape(b, c, h, h)
 
 
 class SPCModel(nn.Module):
-    """SPC forward and adjoint operator using Hadamard patterns."""
+    """SPC forward and adjoint operator using Hadamard patterns.
+
+    The rows of H are orthonormal (H H^T = I_m), so H^T is also the pseudo-inverse.
+    """
 
     def __init__(
         self,
@@ -80,9 +73,4 @@ class SPCModel(nn.Module):
         return forward_spc(x, self.H.to(x.device))
 
     def transpose_pass(self, y: torch.Tensor) -> torch.Tensor:
-        return backward_spc(y, self.H.to(y.device), pinv=False)
-
-    def pseudo_inverse(self, y: torch.Tensor) -> torch.Tensor:
-        # Rows of H are orthonormal (H H^T = I_m), so the pseudo-inverse is exactly H^T.
-        # This avoids an SVD of H on every call.
-        return backward_spc(y, self.H.to(y.device), pinv=False)
+        return backward_spc(y, self.H.to(y.device))

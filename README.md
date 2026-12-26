@@ -164,6 +164,12 @@ $\mathbf{x}_0$ y la misma semilla de ruido que el episodio del agente: un agente
 obtiene exactamente recompensa 0. El retorno es la ganancia, en decenas de dB, sobre el solver fijo y no
 depende de la dificultad de la imagen.
 
+La trayectoria de referencia necesita $v_\theta$ en los mismos tiempos que la del agente, así que el
+entorno evalúa las dos en un solo lote de dos imágenes por paso (`FlowSolverEnv._estimate`) en lugar de
+hacer dos pasadas de la red: el resultado es el mismo y un episodio de entrenamiento cuesta $N$
+evaluaciones en vez de $2N$. OT-ODE como referencia se ejecuta aparte, porque empieza en $t_0$ y
+necesita su propio grafo de autograd.
+
 La variante `dense`, $r_k = \Phi(\hat{\mathbf{x}}_1^{(k+1)}) - \Phi(\hat{\mathbf{x}}_1^{(k)})$, telescopa al mismo
 retorno, pero con un crítico que hace *bootstrapping* premia lo que mejora la estimación inmediata (re-ruido
 parcial) sobre lo que da la mejor imagen final; se conserva solo para ablaciones.

@@ -4,6 +4,8 @@ from pathlib import Path
 
 import torch
 
+from solvers.solver_library import check_agent_solvers
+
 DEFAULT_FM_METHOD = "cfm"
 DEFAULT_FLOW_WEIGHTS = (
     f"weights/fm_{DEFAULT_FM_METHOD}_e_1000_bs_64_lr_0.0003_seed_2_img_32_gpu_0_c_3_si_100_nc_128_rb_2/"
@@ -27,8 +29,10 @@ DEFAULT_VAL_START_IDX = 9000
 
 
 def freeze_module(module: torch.nn.Module) -> torch.nn.Module:
-    module.eval()
-    return module
+    """Evaluation mode. The parameters keep ``requires_grad``: the attention blocks of the U-Net
+    (guided_diffusion ``checkpoint``) differentiate with respect to them inside OT-ODE's
+    back-propagation and fail if they are frozen."""
+    return module.eval()
 
 
 def resolve_agent_checkpoint(path: str | Path) -> Path:
@@ -60,8 +64,6 @@ def load_agent_checkpoint(
     solver_library,
 ) -> dict:
     """Load an agent, after checking that it was trained with the bank of solvers ``solver_library``."""
-    from solvers.solver_library import check_agent_solvers
-
     resolved = resolve_agent_checkpoint(checkpoint_path)
     checkpoint = torch.load(resolved, map_location=device, weights_only=True)
     check_agent_solvers(checkpoint, solver_library, resolved)

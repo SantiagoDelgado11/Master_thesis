@@ -38,6 +38,10 @@ class FlowSolverEnv:
         terminal : r_k = 0 for k < N - 1 and r_{N-1} = Phi(x_N) - Phi(x_N^baseline), where the
                    baseline applies ``baseline_action`` at every step (Flower in the thesis).
         dense    : r_k = Phi(x1_hat_{k+1}) - Phi(x1_hat_k); kept only for ablations.
+
+    Cost. The reference trajectory needs v_theta at the same times as the agent's, so the two
+    are evaluated in one batch of two images per step instead of two separate passes (solvers
+    with ``reuses_velocity``; OT-ODE as reference is run apart, before the episode).
     """
 
     def __init__(
@@ -66,23 +70,44 @@ class FlowSolverEnv:
         self.psnr_reward_weight = float(psnr_reward_weight)
         self.ssim_reward_weight = float(ssim_reward_weight)
         self.reward_mode = reward_mode
-        self.baseline_action = baseline_action
+        self.baseline_solver = (
+            solver_library.get_solver(baseline_action)
+            if reward_mode == "terminal" and baseline_action is not None
+            else None
+        )
         self.baseline_potential = 0.0
         self.baseline_psnr: float | None = None
+        self.x_baseline: torch.Tensor | None = None
         self.x_current: torch.Tensor | None = None
 
+        # The masks only depend on the step index: build them once, on the device.
+        self.masks = torch.stack(
+            [solver_library.action_mask(flow_time(k, self.max_steps)) for k in range(self.max_steps)]
+        ).to(self.device)
+        self.terminal_mask = torch.ones(solver_library.action_dim, dtype=torch.bool, device=self.device)
+        self.terminal_state = torch.zeros(state_builder.state_dim, dtype=torch.float32, device=self.device)
+
         # The solvers' closed forms need A A^T = I: fail here, not in the middle of a run.
-        self.measurements_per_image = check_operator(
-            operator.forward_pass, operator.transpose_pass, (1, *image_shape), device=self.device
-        )
+        check_operator(operator.forward_pass, operator.transpose_pass, (1, *image_shape), device=self.device)
 
     # ------------------------------------------------------------------ helpers
     def _estimate(self, x: torch.Tensor, timestep: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """x1_hat and v_theta of the agent's state at step ``timestep`` (called once per step).
+
+        While a reference trajectory is running, the same network evaluation (a batch of two)
+        also gives its velocity and the reference advances one step.
+        """
         if timestep >= self.max_steps:
             return x, None  # t = 1: the latent is the image
         t = flow_time(timestep, self.max_steps)
         with torch.no_grad():
-            velocity = self.model(x, t)
+            if self.x_baseline is None:
+                velocity = self.model(x, t)
+            else:
+                velocity, baseline_velocity = self.model(torch.cat([x, self.x_baseline]), t).chunk(2)
+                self.x_baseline = self.baseline_solver.step(
+                    self.x_baseline, timestep, self.problem, v=baseline_velocity, generator=self.baseline_generator
+                )
         return x + (1.0 - t) * velocity, velocity
 
     def _potential(self, x1_hat: torch.Tensor) -> tuple[float, float, float]:
@@ -92,9 +117,6 @@ class FlowSolverEnv:
 
     def _noise_generator(self) -> torch.Generator:
         return torch.Generator(device=self.device).manual_seed(self.episode_seed + 1)
-
-    def _mask(self) -> torch.Tensor:
-        return self.solver_library.action_mask(flow_time(self.timestep, self.max_steps)).to(self.device)
 
     def _build_state(self) -> torch.Tensor:
         state, self.residual_ratio = self.state_builder.build(
@@ -137,9 +159,15 @@ class FlowSolverEnv:
         """Start an episode. Returns (state, action mask)."""
         self.begin_episode(sample, seed)
 
-        self.baseline_potential, self.baseline_psnr = 0.0, None
-        if self.reward_mode == "terminal" and self.baseline_action is not None:
-            self.baseline_potential, self.baseline_psnr, _ = self._potential(self.run_fixed(self.baseline_action))
+        self.baseline_potential, self.baseline_psnr, self.x_baseline = 0.0, None, None
+        if self.baseline_solver is not None:
+            if self.baseline_solver.reuses_velocity:
+                # Advances inside ``_estimate``, with its own copy of the episode's noise stream.
+                self.x_baseline = self.x0
+                self.baseline_generator = self._noise_generator()
+            else:
+                reference = run_fixed(self.baseline_solver, self.problem, self.x0, generator=self._noise_generator())
+                self.baseline_potential, self.baseline_psnr, _ = self._potential(reference)
 
         self.generator = self._noise_generator()
         self.timestep = 0
@@ -149,7 +177,7 @@ class FlowSolverEnv:
         self.x_current = self.x0
         self.x1_hat, self.velocity = self._estimate(self.x_current, 0)
         self.potential, self.psnr, self.ssim = self._potential(self.x1_hat)
-        self.mask = self._mask()
+        self.mask = self.masks[0]
         return self._build_state(), self.mask
 
     def step(self, action: int) -> tuple[torch.Tensor, torch.Tensor, float, bool, dict[str, Any]]:
@@ -157,14 +185,15 @@ class FlowSolverEnv:
         if self.x_current is None:
             raise RuntimeError("Call reset() before step().")
         action = int(action)
-        if not bool(self.mask[action]):
+        solver = self.solver_library.get_solver(action)
+        if not solver.available(flow_time(self.timestep, self.max_steps)):
             raise ValueError(
-                f"Action {action} ({self.solver_library.get_solver(action).name}) is masked at "
+                f"Action {action} ({solver.name}) is masked at "
                 f"t = {flow_time(self.timestep, self.max_steps):.3f}."
             )
 
-        self.x_current = self.solver_library.step(
-            action, self.x_current, self.timestep, self.problem, v=self.velocity, generator=self.generator
+        self.x_current = solver.step(
+            self.x_current, self.timestep, self.problem, v=self.velocity, generator=self.generator
         ).detach()
         self.timestep += 1
         done = self.timestep >= self.max_steps
@@ -172,6 +201,9 @@ class FlowSolverEnv:
         self.previous_x1_hat = self.x1_hat
         self.x1_hat, self.velocity = self._estimate(self.x_current, self.timestep)
         potential, self.psnr, self.ssim = self._potential(self.x1_hat)
+        if done and self.x_baseline is not None:
+            # The reference took its last step with the agent's last network evaluation.
+            self.baseline_potential, self.baseline_psnr, _ = self._potential(self.x_baseline)
         if self.reward_mode == "dense":
             reward = potential - self.potential
         else:
@@ -180,18 +212,18 @@ class FlowSolverEnv:
         self.previous_action = action
 
         if done:
-            next_state = torch.zeros(self.state_builder.state_dim, dtype=torch.float32, device=self.device)
-            self.mask = torch.ones(self.solver_library.action_dim, dtype=torch.bool, device=self.device)
+            next_state, self.mask = self.terminal_state, self.terminal_mask
         else:
-            self.mask = self._mask()
+            self.mask = self.masks[self.timestep]
             next_state = self._build_state()
 
         info = {
-            "solver": self.solver_library.get_solver(action).name,
+            "solver": solver.name,
             "reward": reward,
             "psnr": self.psnr,
             "ssim": self.ssim,
-            # dB gained over the fixed-solver baseline by the returned image (NaN without baseline)
+            # dB gained over the fixed-solver baseline by the returned image (NaN without baseline
+            # and, when the baseline runs alongside the agent, before the last step)
             "psnr_gain": self.psnr - self.baseline_psnr if self.baseline_psnr is not None else float("nan"),
             "residual_ratio": self.residual_ratio,
             "flow_time": flow_time(self.timestep, self.max_steps),

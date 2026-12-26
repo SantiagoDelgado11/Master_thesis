@@ -19,8 +19,7 @@ def generate(args):
         num_res_blocks=args.num_res_blocks,
         input_channels=args.channels,
     )
-    teacher.requires_grad_(False)
-    teacher.eval()
+    teacher.requires_grad_(False)  # only used under no_grad; load_velocity_model already set eval()
 
     flow = FlowMatching(method="rf", device=args.device, img_size=args.image_size, channels=args.channels)
 

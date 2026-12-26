@@ -20,7 +20,6 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import math
 import time
 from pathlib import Path
 
@@ -92,7 +91,7 @@ def make_episodes(images: torch.Tensor, operator, opt, device) -> list[dict]:
 
 
 def evaluate_config(solver, episodes: list[dict], operator, opt, device) -> dict:
-    psnr, ssim, peak, finite = [], [], 0.0, True
+    psnr, ssim, peak = [], [], 0.0
     for episode in episodes:
         problem = LinearProblem(
             A=operator.forward_pass,
@@ -103,28 +102,25 @@ def evaluate_config(solver, episodes: list[dict], operator, opt, device) -> dict
         generator = torch.Generator(device=device).manual_seed(episode["noise_seed"])
         x = run_fixed(solver, problem, episode["x0"], generator=generator)
         if not bool(torch.isfinite(x).all()):
-            finite = False
-            continue
+            # One NaN is enough to discard the configuration: do not run the other batches.
+            nan = float("nan")
+            return {"psnr": nan, "ssim": nan, "psnr_std": nan, "max_abs": nan, "diverged": True}
         peak = max(peak, float(x.abs().max()))
         batch_psnr, batch_ssim = image_metrics(x, episode["x_true"])
         psnr.append(batch_psnr)
         ssim.append(batch_ssim)
 
-    diverged = (not finite) or peak > DIVERGENCE_THRESHOLD
-    if not finite:
-        return {"psnr": float("nan"), "ssim": float("nan"), "psnr_std": float("nan"), "max_abs": float("nan"),
-                "diverged": True}
     psnr, ssim = torch.cat(psnr), torch.cat(ssim)
     return {
         "psnr": float(psnr.mean()),
         "ssim": float(ssim.mean()),
         "psnr_std": float(psnr.std(unbiased=False)),
         "max_abs": peak,
-        "diverged": diverged,
+        "diverged": peak > DIVERGENCE_THRESHOLD,
     }
 
 
-def at_grid_edge(name: str, params: dict, grid: list[dict]) -> list[str]:
+def at_grid_edge(params: dict, grid: list[dict]) -> list[str]:
     """Parameters whose selected value is the smallest or largest one that was tried."""
     edges = []
     for key, value in params.items():
@@ -185,7 +181,7 @@ def main(opt) -> None:
                 notes.append(f"{name}: every configuration diverged; nothing was selected.")
             continue
         best[name] = max(candidates, key=lambda row: row["psnr"])
-        for edge in at_grid_edge(name, best[name]["params"], grids[name]):
+        for edge in at_grid_edge(best[name]["params"], grids[name]):
             notes.append(f"{name}: {edge}; extend the grid if it can be extended.")
     for row in rows:
         if row["diverged"]:

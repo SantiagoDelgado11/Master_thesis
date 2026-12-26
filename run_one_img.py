@@ -3,7 +3,6 @@ import os
 
 import matplotlib.pyplot as plt
 import torch
-import wandb
 
 from utils.torchvision_compat import patch_torchvision_fake_registration
 
@@ -53,15 +52,8 @@ def main(opt):
 
     ckpt = build_backbone(opt.weights, opt.image_size, device)
 
-    dataset = CIFAR10(
-        root="data",
-        train=False,
-        download=True,
-        transform=transforms.Compose([transforms.ToTensor()]),
-    )
-
-    GT = dataset[opt.idx][0].unsqueeze(0).to(device)
-    GT = GT * 2 - 1
+    dataset = CIFAR10(root="data", train=False, download=True, transform=transforms.ToTensor())
+    GT = dataset[opt.idx][0].unsqueeze(0).to(device) * 2 - 1
 
     inverse_model = SPCModel(
         im_size=opt.image_size,
@@ -110,12 +102,9 @@ def main(opt):
     PSNR = PeakSignalNoiseRatio(data_range=1.0).to(device)
 
     reconstruction_model_domain = reconstruction.detach()
-    reconstruction = (reconstruction_model_domain + 1) / 2
-    GT = (GT + 1) / 2
+    reconstruction = ((reconstruction_model_domain + 1) / 2).clamp(0, 1)
+    GT = ((GT + 1) / 2).clamp(0, 1)
     x_estimate_vis = ((x_estimate + 1) / 2).clamp(0, 1)
-
-    reconstruction = reconstruction.clamp(0, 1)
-    GT = GT.clamp(0, 1)
 
     error_map = (reconstruction - GT).abs().mean(dim=1, keepdim=True)
 
@@ -124,16 +113,19 @@ def main(opt):
     consistency = torch.linalg.norm(inverse_model.forward_pass(reconstruction_model_domain) - y).item()
     error = torch.linalg.norm(reconstruction - GT).item()
 
+    def to_image(batch: torch.Tensor):
+        return batch[0].permute(1, 2, 0).cpu().numpy()
+
     fig, ax = plt.subplots(1, 4, figsize=(25, 5))
-    ax[0].imshow(GT[0].permute(1, 2, 0).cpu().detach().numpy())
+    ax[0].imshow(to_image(GT))
     ax[0].axis("off")
     ax[0].set_title("Ground Truth")
 
-    ax[1].imshow(x_estimate_vis[0].permute(1, 2, 0).cpu().detach().numpy())
+    ax[1].imshow(to_image(x_estimate_vis))
     ax[1].axis("off")
     ax[1].set_title("A^T y")
 
-    ax[2].imshow(reconstruction[0].permute(1, 2, 0).cpu().detach().numpy())
+    ax[2].imshow(to_image(reconstruction))
     ax[2].axis("off")
     title = f"{opt.algo} Predicted\nSSIM: {ssim_pred:.4f}, PSNR: {psnr_pred:.2f}"
     if action_summary:
@@ -141,7 +133,7 @@ def main(opt):
         title = f"{title}\n{counts_text}"
     ax[2].set_title(title)
 
-    ax[3].imshow(error_map[0, 0].cpu().detach().numpy(), cmap="jet")
+    ax[3].imshow(error_map[0, 0].cpu().numpy(), cmap="jet")
     ax[3].axis("off")
     ax[3].set_title(f"Error Map ({opt.algo} - GT)")
     plt.colorbar(ax[3].images[0], ax=ax[3])
@@ -162,6 +154,8 @@ def main(opt):
         plt.close()
 
     if opt.use_wandb == "True":
+        import wandb  # only when asked for: importing it takes seconds
+
         # Authenticate beforehand with `wandb login` or the WANDB_API_KEY environment variable.
         wandb.init(
             project=opt.project_name,
@@ -194,7 +188,6 @@ if __name__ == "__main__":
     p.add_argument("--idx", type=int, default=10)
     p.add_argument("--weights", type=str, default=DEFAULT_FLOW_WEIGHTS)
     p.add_argument("--agent_weights", type=str, default=DEFAULT_PPO_AGENT_WEIGHTS)
-    p.add_argument("--batch_size", type=int, default=1, help="Unused for one-image inference")
     p.add_argument("--image_size", type=int, default=32)
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--device", type=str, default="cuda")

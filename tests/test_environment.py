@@ -15,6 +15,7 @@ import torch
 
 from agents.agent import PPOAgent
 from environment.flow_env import EpisodeSample, FlowSolverEnv
+from environment.reward import psnr_db
 from environment.state_builder import StateBuilder
 from solvers.literature_solvers import run_steps
 from solvers.solver_library import (
@@ -233,6 +234,31 @@ def test_reward_reference_is_flower_with_the_same_x0_and_noise():
     assert reward_other != pytest.approx(0.0, abs=1e-6)
 
 
+@pytest.mark.parametrize("baseline", [PNPFLOW, FLOWER, OTODE, FIG, FLOWCHEF])
+def test_reference_is_the_solver_alone_whatever_the_agent_does(baseline):
+    """The reference shares the agent's network evaluations (one batch of two images per step,
+    except OT-ODE, which is run apart): it must still be ``run_fixed`` of that solver."""
+    env = make_env(baseline_action=baseline)
+    policy = lambda state, mask, k: (PNPFLOW, FIG, FLOWCHEF)[k % 3]  # noqa: E731
+    x_agent, reward = run_episode(env, make_sample(), policy)
+    reference = env.run_fixed(baseline)
+
+    assert env.baseline_psnr == pytest.approx(psnr_db(reference, env.x_true), abs=1e-4)
+    expected_reward = (psnr_db(x_agent, env.x_true) - psnr_db(reference, env.x_true)) / 10.0
+    assert reward == pytest.approx(expected_reward, abs=1e-5)
+    if env.solver_library.get_solver(baseline).reuses_velocity:
+        assert torch.allclose(env.x_baseline, reference, atol=1e-6)
+
+
+def test_reference_does_not_add_network_evaluations():
+    """Agent and Flower reference together cost N evaluations (of two images), not 2 N."""
+    env = make_env(baseline_action=FLOWER)
+    calls = []
+    env.model.register_forward_hook(lambda module, args, output: calls.append(args[0].shape[0]))
+    run_episode(env, make_sample(), lambda state, mask, k: FLOWCHEF)
+    assert calls == [2] * STEPS
+
+
 def test_environment_does_not_touch_the_global_rng_when_seeded():
     env = make_env(baseline_action=FLOWER)
     torch.manual_seed(123)
@@ -268,7 +294,7 @@ def test_evaluate_actions_uses_the_same_masked_distribution_as_sampling():
     env = make_env()
     agent = make_agent(env)
     torch.manual_seed(1)
-    trajectory, _ = rollout_episode(env, agent, make_sample(), "cpu")
+    trajectory, _ = rollout_episode(env, agent, make_sample())
     states, masks = torch.stack(trajectory.states), torch.stack(trajectory.masks)
     actions = torch.tensor(trajectory.actions)
     with torch.no_grad():
