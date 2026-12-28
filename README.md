@@ -238,6 +238,16 @@ python run_one_img.py --algo PPO --weights ...
 python evaluate_compression_ratios.py --weights ... --agent_weights ...
 ```
 
+Toda la cadena de CIFAR-10 (pasos 1, 2 y 4) en un solo comando, que se puede relanzar tras una
+interrupción porque salta lo que ya terminó:
+
+```bash
+python run_pipeline.py --fm_methods cfm     # sin --fm_methods: cfm, otcfm y rf, un agente sobre cada uno
+```
+
+Los parámetros de los solvers de cada modelo quedan en `configs/solvers_cifar10_<método>.json`, el agente
+en `weights/ppo_literature_solvers_<método>/` y los registros en `results/pipeline/`.
+
 Valores por defecto del problema: $N = 50$, $\gamma = 0.5$, $\sigma_n = 0.1$. El agente y los parámetros de
 los solvers corresponden a un número de pasos, una tasa de compresión, un nivel de ruido y un orden de
 filas concretos (`--flow_steps`, `--sampling_ratio`, `--measurement_noise_std`, `--hadamard_ordering`);
