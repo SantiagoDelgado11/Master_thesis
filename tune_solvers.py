@@ -27,27 +27,31 @@ import torch
 
 from utils.torchvision_compat import patch_torchvision_fake_registration
 
-patch_torchvision_fake_registration()
+patch_torchvision_fake_registration()  # before anything imports torchvision (torchmetrics does)
 
 from torchmetrics.functional.image import structural_similarity_index_measure
-from torchvision import transforms
-from torchvision.datasets import CIFAR10
 
 from solvers.base_flow_solver import LinearProblem, check_operator, randn_like, run_fixed
 from solvers.solver_library import DEFAULT_SOLVER_CONFIG, SOLVER_CLASSES, SOLVER_NAMES
+from utils.datasets import add_dataset_arguments, load_split, validation_start
 from utils.flow_matching import load_velocity_model
 from utils.ppo_utils import (
     DEFAULT_FLOW_STEPS,
     DEFAULT_FLOW_WEIGHTS,
     DEFAULT_MEASUREMENT_NOISE_STD,
     DEFAULT_SAMPLING_RATIO,
-    DEFAULT_VAL_START_IDX,
     freeze_module,
 )
-from utils.SPC_model import SPCModel
+from utils.SPC_model import build_spc_operator
 
 # An image in [-1, 1] whose reconstruction leaves this range has blown up.
 DIVERGENCE_THRESHOLD = 10.0
+
+# FlowChef grid of docs/solvers_matematica.md, written for M = 1536 measurements per image
+# (32 x 32, gamma = 0.5). FlowChef's step is beta = 2 s / M, so for another M the same grid of
+# beta is s * M / 1536.
+FLOWCHEF_S = [30.0, 60.0, 100.0, 200.0, 350.0, 500.0]
+FLOWCHEF_S_MEASUREMENTS = 1536
 
 
 def build_grids(opt) -> dict[str, list[dict]]:
@@ -135,12 +139,15 @@ def main(opt) -> None:
     device = torch.device(f"cuda:{opt.gpu_id}" if use_cuda else "cpu")
 
     model = freeze_module(load_velocity_model(opt.weights, image_size=opt.image_size, device=device))
-    operator = SPCModel(opt.image_size, opt.sampling_ratio, ordering=opt.hadamard_ordering).to(device)
+    operator = build_spc_operator(opt.image_size, opt.sampling_ratio, ordering=opt.hadamard_ordering).to(device)
     measurements = check_operator(
         operator.forward_pass, operator.transpose_pass, (1, 3, opt.image_size, opt.image_size), device=device
     )
 
-    dataset = CIFAR10(root=opt.data_dir, train=False, download=True, transform=transforms.ToTensor())
+    dataset = load_split(opt.dataset, opt.data_dir, "val", opt.image_size)
+    if opt.val_start_idx is None:
+        opt.val_start_idx = validation_start(opt.dataset)
+    split_name = "CIFAR-10 test" if opt.dataset == "cifar10" else f"{opt.dataset} val"
     indices = range(opt.val_start_idx, opt.val_start_idx + opt.num_images)
     images = torch.stack([dataset[i][0] for i in indices]) * 2.0 - 1.0
     episodes = make_episodes(images, operator, opt, device)
@@ -150,11 +157,16 @@ def main(opt) -> None:
     ).mean()
     print(
         f"N={opt.flow_steps} gamma={opt.sampling_ratio} (M={measurements}) sigma_n={opt.measurement_noise_std} "
-        f"ordering={opt.hadamard_ordering} | validation: CIFAR-10 test [{indices.start}, {indices.stop}) "
+        f"ordering={opt.hadamard_ordering} | validation: {split_name} [{indices.start}, {indices.stop}) "
         f"x {opt.num_seeds} seed(s) | A^T y: {back_projection:.2f} dB",
         flush=True,
     )
 
+    if opt.flowchef_s is None:
+        scale = measurements / FLOWCHEF_S_MEASUREMENTS
+        opt.flowchef_s = [s * scale for s in FLOWCHEF_S]
+        if scale != 1.0:
+            print(f"FlowChef: default grid of s scaled by M / {FLOWCHEF_S_MEASUREMENTS} = {scale:g} (same 2 s / M)")
     grids = build_grids(opt)
     rows = []
     for cls in SOLVER_CLASSES:
@@ -209,7 +221,7 @@ def main(opt) -> None:
         "image_size": opt.image_size,
         "measurements_per_image": measurements,
         "validation": {
-            "split": "CIFAR-10 test",
+            "split": split_name,
             "start_idx": opt.val_start_idx,
             "num_images": opt.num_images,
             "num_seeds": opt.num_seeds,
@@ -281,7 +293,7 @@ def main(opt) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Sweep the solver parameters on validation images.")
     parser.add_argument("--weights", type=str, default=DEFAULT_FLOW_WEIGHTS)
-    parser.add_argument("--data_dir", type=str, default="data")
+    add_dataset_arguments(parser)
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--gpu_id", type=int, default=0)
     parser.add_argument("--image_size", type=int, default=32)
@@ -297,7 +309,7 @@ if __name__ == "__main__":
     parser.add_argument("--measurement_noise_std", type=float, default=DEFAULT_MEASUREMENT_NOISE_STD)
 
     # ---- validation images (never the test images) ----
-    parser.add_argument("--val_start_idx", type=int, default=DEFAULT_VAL_START_IDX)
+    parser.add_argument("--val_start_idx", type=int, default=None, help="Default: see utils.datasets.validation_start")
     parser.add_argument("--num_images", type=int, default=128)
     parser.add_argument("--num_seeds", type=int, default=1)
     parser.add_argument("--batch_size", type=int, default=64)
@@ -307,6 +319,12 @@ if __name__ == "__main__":
     parser.add_argument("--otode_t0", type=float, nargs="+", default=[0.1, 0.2, 0.3, 0.4])
     parser.add_argument("--fig_K", type=int, nargs="+", default=[1, 2, 5])
     parser.add_argument("--fig_c", type=float, nargs="+", default=[0.1, 0.3, 1.0, 3.0, 10.0])
-    parser.add_argument("--flowchef_s", type=float, nargs="+", default=[30.0, 60.0, 100.0, 200.0, 350.0, 500.0])
+    parser.add_argument(
+        "--flowchef_s",
+        type=float,
+        nargs="+",
+        default=None,
+        help=f"Default: {FLOWCHEF_S} for M = {FLOWCHEF_S_MEASUREMENTS}, scaled by M / {FLOWCHEF_S_MEASUREMENTS} otherwise",
+    )
 
     main(parser.parse_args())

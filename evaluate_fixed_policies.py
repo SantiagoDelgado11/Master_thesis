@@ -11,8 +11,8 @@ solver alone, as published (OT-ODE then starts at t0 from t0 A^T y + (1 - t0) x_
 A during the first fraction p of the steps and B afterwards, inside the agent's environment; it
 fails if it asks for a masked action (OT-ODE before t0).
 
-By default the images are validation images (CIFAR-10 test split from index 9000). For test
-numbers pass --start_idx below that index.
+By default the images are validation images (CIFAR-10: test split from index 9000, pass
+--start_idx below it for test numbers; other datasets: their validation split).
 """
 
 from __future__ import annotations
@@ -23,10 +23,7 @@ import torch
 
 from utils.torchvision_compat import patch_torchvision_fake_registration
 
-patch_torchvision_fake_registration()
-
-from torchvision import transforms
-from torchvision.datasets import CIFAR10
+patch_torchvision_fake_registration()  # before anything imports torchvision (torchmetrics does)
 
 from environment.flow_env import EpisodeSample, FlowSolverEnv
 from environment.reward import psnr_db
@@ -39,16 +36,16 @@ from solvers.solver_library import (
     tuning_mismatches,
 )
 from training.evaluation import evaluate_fixed_solver, evaluate_policy, fixed_policy
+from utils.datasets import add_dataset_arguments, load_split, validation_start
 from utils.flow_matching import load_velocity_model
 from utils.ppo_utils import (
     DEFAULT_FLOW_STEPS,
     DEFAULT_FLOW_WEIGHTS,
     DEFAULT_MEASUREMENT_NOISE_STD,
     DEFAULT_SAMPLING_RATIO,
-    DEFAULT_VAL_START_IDX,
     freeze_module,
 )
-from utils.SPC_model import SPCModel
+from utils.SPC_model import build_spc_operator
 
 
 def main(opt) -> None:
@@ -56,8 +53,10 @@ def main(opt) -> None:
     device = torch.device(f"cuda:{opt.gpu_id}" if use_cuda else "cpu")
 
     model = freeze_module(load_velocity_model(opt.weights, image_size=opt.image_size, device=device))
-    dataset = CIFAR10(root=opt.data_dir, train=False, download=True, transform=transforms.ToTensor())
-    operator = SPCModel(opt.image_size, opt.sampling_ratio, ordering=opt.hadamard_ordering).to(device)
+    dataset = load_split(opt.dataset, opt.data_dir, "val", opt.image_size)
+    if opt.start_idx is None:
+        opt.start_idx = validation_start(opt.dataset)
+    operator = build_spc_operator(opt.image_size, opt.sampling_ratio, ordering=opt.hadamard_ordering).to(device)
 
     solver_config = load_solver_config(opt.solver_config)
     library = build_solver_library(model, opt.flow_steps, solver_config["solvers"])
@@ -112,12 +111,12 @@ def main(opt) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Compare fixed solver policies with several seeds per image.")
     parser.add_argument("--weights", type=str, default=DEFAULT_FLOW_WEIGHTS)
-    parser.add_argument("--data_dir", type=str, default="data")
+    add_dataset_arguments(parser)
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--gpu_id", type=int, default=0)
     parser.add_argument("--image_size", type=int, default=32)
     parser.add_argument("--num_images", type=int, default=8)
-    parser.add_argument("--start_idx", type=int, default=DEFAULT_VAL_START_IDX)
+    parser.add_argument("--start_idx", type=int, default=None, help="Default: first validation image")
     parser.add_argument("--num_seeds", type=int, default=3)
     parser.add_argument("--policies", type=str, nargs="+", default=["P", "F", "O", "G", "C", "F>O@0.5", "F>G@0.5"])
 

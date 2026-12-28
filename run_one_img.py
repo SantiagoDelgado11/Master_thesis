@@ -6,16 +6,14 @@ import torch
 
 from utils.torchvision_compat import patch_torchvision_fake_registration
 
-patch_torchvision_fake_registration()
+patch_torchvision_fake_registration()  # before anything imports torchvision (torchmetrics does)
 
 from torchmetrics.image import PeakSignalNoiseRatio, StructuralSimilarityIndexMeasure
-from torchvision import transforms
-from torchvision.datasets import CIFAR10
 
 from algos.fixed_solver import FixedSolver
 from algos.ppo import PPO
 from solvers.solver_library import DEFAULT_SOLVER_CONFIG, SOLVER_NAMES, load_solver_config, tuning_mismatches
-from utils.SPC_model import SPCModel
+from utils.datasets import add_dataset_arguments, load_split
 from utils.flow_matching import load_velocity_model
 from utils.ppo_utils import (
     DEFAULT_FLOW_STEPS,
@@ -27,6 +25,7 @@ from utils.ppo_utils import (
     DEFAULT_SAMPLING_RATIO,
     freeze_module,
 )
+from utils.SPC_model import build_spc_operator
 from utils.utils import set_seed
 
 
@@ -52,14 +51,10 @@ def main(opt):
 
     ckpt = build_backbone(opt.weights, opt.image_size, device)
 
-    dataset = CIFAR10(root="data", train=False, download=True, transform=transforms.ToTensor())
+    dataset = load_split(opt.dataset, opt.data_dir, "test", opt.image_size)
     GT = dataset[opt.idx][0].unsqueeze(0).to(device) * 2 - 1
 
-    inverse_model = SPCModel(
-        im_size=opt.image_size,
-        compression_ratio=opt.sampling_ratio,
-        ordering=opt.hadamard_ordering,
-    ).to(device)
+    inverse_model = build_spc_operator(opt.image_size, opt.sampling_ratio, ordering=opt.hadamard_ordering).to(device)
 
     # Every method sees the same (optionally noisy) measurements.
     y = inverse_model.forward_pass(GT)
@@ -185,7 +180,8 @@ def main(opt):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--idx", type=int, default=10)
+    p.add_argument("--idx", type=int, default=10, help="Index of the image in the test split")
+    add_dataset_arguments(p)
     p.add_argument("--weights", type=str, default=DEFAULT_FLOW_WEIGHTS)
     p.add_argument("--agent_weights", type=str, default=DEFAULT_PPO_AGENT_WEIGHTS)
     p.add_argument("--image_size", type=int, default=32)

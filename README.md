@@ -244,3 +244,47 @@ filas concretos (`--flow_steps`, `--sampling_ratio`, `--measurement_noise_std`, 
 úsalos en inferencia con los mismos valores.
 
 W&B: autenticarse con `wandb login` o la variable `WANDB_API_KEY` (no se guardan claves en el código).
+
+## 8. Modelos preentrenados e imágenes más grandes
+
+Los solvers no dependen del tamaño de la imagen ni de quién entrenó $v_\theta$: basta con que el modelo
+siga la convención de la sección 2 ($t = 0$ ruido, $t = 1$ dato, imágenes en $[-1, 1]$). Los modelos de
+flow matching publicados con PnP-Flow (Martin et al., ICLR 2025,
+[annegnx/PnP-Flow](https://github.com/annegnx/PnP-Flow)) la cumplen y se usan tal cual:
+
+| Nombre | Datos | Tamaño | Red |
+|---|---|---|---|
+| `pnpflow_celeba` | CelebA | 128 × 128 | U-Net, 34 M de parámetros |
+| `pnpflow_afhq_cat` | AFHQ-Cat | 256 × 256 | U-Net, 31 M de parámetros |
+
+```bash
+# 1. Descargar el modelo (weights/pretrained/<nombre>/model_final.pt) y comprobar que carga
+python download_pretrained.py pnpflow_celeba
+
+# 2. Ajustar los solvers para ese modelo y ese tamaño, en un archivo de configuración propio
+python tune_solvers.py --weights weights/pretrained/pnpflow_celeba/model_final.pt --image_size 128 \
+    --dataset celeba --data_dir data/celeba --batch_size 8 \
+    --solver_config configs/solvers_pnpflow_celeba.json --write_config
+
+# 3. Entrenar el agente con esa configuración, en una carpeta nueva
+python run_training.py --weights weights/pretrained/pnpflow_celeba/model_final.pt --image_size 128 \
+    --dataset celeba --data_dir data/celeba \
+    --solver_config configs/solvers_pnpflow_celeba.json --checkpoint_dir weights/ppo_pnpflow_celeba
+```
+
+`run_one_img.py` y `evaluate_fixed_policies.py` aceptan los mismos `--weights`, `--image_size`,
+`--dataset`, `--data_dir` y `--solver_config`.
+
+- **Modelo.** `load_velocity_model` reconoce el formato del checkpoint (el de `train_flow.py` o el de
+  PnP-Flow). La U-Net de PnP-Flow es la de
+  [CW-Huang/sdeflow-light](https://github.com/CW-Huang/sdeflow-light) (licencia MIT), copiada sin cambios en
+  `external/sdeflow_light/`.
+- **Datos.** `--dataset cifar10 | celeba | afhq_cat | folder`; la estructura de carpetas que espera cada
+  uno está en `utils/datasets.py`. `folder` sirve para cualquier conjunto de imágenes con subcarpetas
+  `train/`, `val/` y `test/`. Los conjuntos no se descargan solos, salvo CIFAR-10.
+- **Operador.** Por encima de 64 × 64 la matriz de Hadamard no cabe en memoria: `build_spc_operator`
+  devuelve entonces `FastSPCModel`, que aplica la transformada por filas y columnas sin guardar la matriz
+  y da el mismo resultado que `SPCModel`. El lado de la imagen debe ser potencia de dos.
+- **Parámetros.** Los de `configs/solvers.json` son del problema de CIFAR-10. Para otro modelo u otro
+  tamaño hay que repetir `tune_solvers.py`; la rejilla por defecto de FlowChef se escala con el número
+  de mediciones para conservar $\beta = 2s/M$.

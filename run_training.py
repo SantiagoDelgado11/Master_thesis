@@ -13,10 +13,7 @@ from tqdm import tqdm
 
 from utils.torchvision_compat import patch_torchvision_fake_registration
 
-patch_torchvision_fake_registration()
-
-from torchvision import transforms
-from torchvision.datasets import CIFAR10
+patch_torchvision_fake_registration()  # before anything imports torchvision (torchmetrics does)
 
 from agents.agent import PPOAgent
 from environment.flow_env import EpisodeSample, FlowSolverEnv
@@ -30,7 +27,7 @@ from solvers.solver_library import (
 )
 from training.evaluation import agent_policy, compress_actions, evaluate_fixed_solver, evaluate_policy
 from training.reinforce_trainer import PPOTrainer, PPOTrainerConfig
-from utils.SPC_model import SPCModel
+from utils.datasets import add_dataset_arguments, load_split, validation_start
 from utils.flow_matching import load_velocity_model
 from utils.ppo_utils import (
     DEFAULT_FLOW_STEPS,
@@ -42,6 +39,7 @@ from utils.ppo_utils import (
     DEFAULT_VAL_START_IDX,
     freeze_module,
 )
+from utils.SPC_model import build_spc_operator
 
 
 def str2bool(value) -> bool:
@@ -95,15 +93,13 @@ def train(args) -> None:
     if str(args.sampling_method).lower() != "hadamard":
         raise ValueError(f"Unsupported sampling_method='{args.sampling_method}'. Only 'hadamard' is supported.")
 
-    train_dataset = CIFAR10(root=args.data_dir, train=True, download=True, transform=transforms.ToTensor())
-    val_dataset = CIFAR10(root=args.data_dir, train=False, download=True, transform=transforms.ToTensor())
+    train_dataset = load_split(args.dataset, args.data_dir, "train", args.image_size)
+    val_dataset = load_split(args.dataset, args.data_dir, "val", args.image_size)
+    if args.val_start_idx is None:
+        args.val_start_idx = validation_start(args.dataset)
 
     # The operator does not change between episodes: build it once.
-    operator = SPCModel(
-        im_size=args.image_size,
-        compression_ratio=args.sampling_ratio,
-        ordering=args.hadamard_ordering,
-    ).to(device)
+    operator = build_spc_operator(args.image_size, args.sampling_ratio, ordering=args.hadamard_ordering).to(device)
 
     # Solver parameters come from the configuration file only (no defaults in the code).
     solver_config = load_solver_config(args.solver_config)
@@ -211,8 +207,9 @@ def train(args) -> None:
         f"({steps_per_update} decisions per update), device {device}"
     )
     say(
+        f"  data          : {args.dataset} ({args.data_dir}), {len(train_dataset)} training images\n"
         f"  validation    : every {args.eval_every} updates on {args.val_images} images "
-        f"(CIFAR-10 test split from index {args.val_start_idx}) x {args.val_seeds} seed(s)"
+        f"(validation images from index {args.val_start_idx}) x {args.val_seeds} seed(s)"
     )
     say(
         f"  checkpoints   : {args.checkpoint_dir}  (latest.pt every update, numbered every "
@@ -235,7 +232,7 @@ def train(args) -> None:
     baseline_settings = {
         key: getattr(args, key)
         for key in (
-            "weights", "sampling_ratio", "hadamard_ordering", "measurement_noise_std",
+            "weights", "dataset", "image_size", "sampling_ratio", "hadamard_ordering", "measurement_noise_std",
             "val_start_idx", "val_images", "val_seeds",
         )
     }
@@ -313,8 +310,13 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--gpu_id", type=int, default=0)
-    parser.add_argument("--data_dir", type=str, default="data")
-    parser.add_argument("--weights", type=str, default=DEFAULT_FLOW_WEIGHTS, help="v_theta checkpoint (train_flow.py)")
+    add_dataset_arguments(parser)
+    parser.add_argument(
+        "--weights",
+        type=str,
+        default=DEFAULT_FLOW_WEIGHTS,
+        help="v_theta checkpoint: train_flow.py or a published one (download_pretrained.py)",
+    )
 
     parser.add_argument("--image_size", type=int, default=32)
     parser.add_argument("--input_channels", type=int, default=3)
@@ -363,8 +365,9 @@ def parse_args():
     parser.add_argument(
         "--val_start_idx",
         type=int,
-        default=DEFAULT_VAL_START_IDX,
-        help="First validation image in the CIFAR-10 test split (test results use the indices below it)",
+        default=None,
+        help=f"First validation image (default: {DEFAULT_VAL_START_IDX} in the CIFAR-10 test split, whose "
+        "lower indices are the test images; 0 in the validation split of the other datasets)",
     )
     parser.add_argument("--val_seeds", type=int, default=1, help="Noise seeds per validation image")
 

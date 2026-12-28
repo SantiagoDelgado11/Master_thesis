@@ -33,6 +33,10 @@ DEFAULT_TIME_SCALE = 1000.0
 DEFAULT_UNET = {"num_channels": 128, "num_res_blocks": 2, "num_heads": 4, "num_head_channels": 64, "dropout": 0.1}
 # Checkpoints written before the full size was stored in them are this smaller model.
 LEGACY_UNET = {"num_channels": 64, "num_res_blocks": 3, "num_heads": 1, "num_head_channels": -1, "dropout": 0.0}
+# U-Net of the OT flow matching models published with PnP-Flow (annegnx/PnP-Flow, ``define_model``):
+# CelebA 128x128 and AFHQ-Cat 256x256. Same convention as this project (t = 0 noise, t = 1 data,
+# images in [-1, 1]); the network reads t in [0, 1] as it is, so its time scale is 1.
+PNPFLOW_UNET = {"ch": 32, "ch_mult": (1, 2, 4, 8), "num_res_blocks": 6, "attn_resolutions": (16, 8)}
 
 
 class VelocityField(nn.Module):
@@ -99,6 +103,22 @@ def checkpoint_unet_config(
     return config
 
 
+def _load_pnpflow_model(state: dict, image_size: int, input_channels: int, path: str | Path) -> VelocityField:
+    """Flow matching model published with PnP-Flow: a bare state dict of the sdeflow-light U-Net."""
+    from external.sdeflow_light.unet import UNet
+
+    net = UNet(input_channels=input_channels, input_height=image_size, resamp_with_conv=True, **PNPFLOW_UNET)
+    try:
+        net.load_state_dict(state)
+    except RuntimeError as exc:
+        # The attention blocks sit at the 16x16 and 8x8 levels, so the layers depend on the image size.
+        raise ValueError(
+            f"{path} does not match a {image_size}x{image_size} model. Pass the --image_size it was "
+            "trained with (PnP-Flow models: CelebA 128, AFHQ-Cat 256)."
+        ) from exc
+    return VelocityField(net, time_scale=1.0)
+
+
 def load_velocity_model(
     weights_path: str | Path,
     image_size: int,
@@ -107,14 +127,21 @@ def load_velocity_model(
     num_res_blocks: int | None = None,
     input_channels: int = 3,
 ) -> VelocityField:
-    """Load a v_theta checkpoint written by ``train_flow.py`` (key ``model_state`` = U-Net weights).
+    """Load v_theta, in evaluation mode, from either kind of checkpoint:
 
-    The U-Net size is read from the checkpoint (see ``checkpoint_unet_config``).
+    * written by ``train_flow.py`` (key ``model_state`` = U-Net weights; the U-Net size is read
+      from the checkpoint, see ``checkpoint_unet_config``);
+    * published with PnP-Flow (``download_pretrained.py``), recognised by its layer names.
+
+    Only tensors and plain Python types are unpickled (``weights_only=True``): a downloaded file
+    cannot run code.
     """
     if not Path(weights_path).exists():
         raise FileNotFoundError(f"Flow matching checkpoint not found: {weights_path}")
 
-    checkpoint = torch.load(weights_path, map_location=device, weights_only=False)
+    checkpoint = torch.load(weights_path, map_location=device, weights_only=True)
+    if isinstance(checkpoint, dict) and "begin_conv.weight" in checkpoint:
+        return _load_pnpflow_model(checkpoint, image_size, input_channels, weights_path).to(device).eval()
     ckpt_args = checkpoint.get("args", {}) if isinstance(checkpoint, dict) else {}
     time_scale = float(ckpt_args.get("time_scale", DEFAULT_TIME_SCALE))
 
