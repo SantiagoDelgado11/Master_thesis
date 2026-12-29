@@ -236,6 +236,9 @@ python run_training.py --weights weights/<run>/checkpoints/latest.pth.tar
 # 5. Reconstruir una imagen / evaluar tasas de compresión
 python run_one_img.py --algo PPO --weights ...
 python evaluate_compression_ratios.py --weights ... --agent_weights ...
+
+# 6. Figuras: imagen real, cada solver solo y el agente sobre los mismos episodios (results/comparison/)
+python compare_methods.py --weights ... --agent_weights ... --solver_config ...
 ```
 
 Toda la cadena de CIFAR-10 (pasos 1, 2 y 4) en un solo comando, que se puede relanzar tras una
