@@ -159,9 +159,12 @@ r_k = 0 \ \ (k < N-1), \qquad r_{N-1} = \Phi(\mathbf{x}_N) - \Phi\left(\mathbf{x
 ```
 
 donde $\mathbf{x}_N^{\text{ref}}$ es el resultado del solver de referencia usado solo
-(`--baseline_solver`, por defecto Flower con $\gamma = 0$) con las mismas mediciones, el mismo
-$\mathbf{x}_0$ y la misma semilla de ruido que el episodio del agente: un agente que elige siempre Flower
-obtiene exactamente recompensa 0. El retorno es la ganancia, en decenas de dB, sobre el solver fijo y no
+(`--baseline_solver`, por defecto `best`: el mejor solver fijo en validación) con las mismas mediciones, el mismo
+$\mathbf{x}_0$ y la misma semilla de ruido que el episodio del agente: un agente que elige siempre ese solver
+obtiene exactamente recompensa 0. La política inicial también parte de ese solver (`--init_solver best`,
+`--init_prob 0.95`): si la referencia no es el mejor solver fijo, copiarla es un óptimo local sin varianza
+y el agente puede quedarse por debajo del mejor (`--baseline_solver Flower --init_solver none` reproduce el
+esquema anterior). El retorno es la ganancia, en decenas de dB, sobre el solver fijo y no
 depende de la dificultad de la imagen.
 
 La trayectoria de referencia necesita $v_\theta$ en los mismos tiempos que la del agente, así que el

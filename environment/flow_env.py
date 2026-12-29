@@ -36,7 +36,8 @@ class FlowSolverEnv:
 
     Reward modes, with Phi the quality potential (PSNR / SSIM against the ground truth):
         terminal : r_k = 0 for k < N - 1 and r_{N-1} = Phi(x_N) - Phi(x_N^baseline), where the
-                   baseline applies ``baseline_action`` at every step (Flower in the thesis).
+                   baseline applies ``baseline_action`` at every step (run_training.py uses the
+                   best fixed solver on validation, so a positive return means beating it).
         dense    : r_k = Phi(x1_hat_{k+1}) - Phi(x1_hat_k); kept only for ablations.
 
     Cost. The reference trajectory needs v_theta at the same times as the agent's, so the two
@@ -70,11 +71,7 @@ class FlowSolverEnv:
         self.psnr_reward_weight = float(psnr_reward_weight)
         self.ssim_reward_weight = float(ssim_reward_weight)
         self.reward_mode = reward_mode
-        self.baseline_solver = (
-            solver_library.get_solver(baseline_action)
-            if reward_mode == "terminal" and baseline_action is not None
-            else None
-        )
+        self.set_baseline(baseline_action)
         self.baseline_potential = 0.0
         self.baseline_psnr: float | None = None
         self.x_baseline: torch.Tensor | None = None
@@ -89,6 +86,15 @@ class FlowSolverEnv:
 
         # The solvers' closed forms need A A^T = I: fail here, not in the middle of a run.
         check_operator(operator.forward_pass, operator.transpose_pass, (1, *image_shape), device=self.device)
+
+    def set_baseline(self, baseline_action: int | None) -> None:
+        """Fixed solver the terminal reward is measured against (None: no reference; ignored by
+        the dense reward). Takes effect at the next ``reset``."""
+        self.baseline_solver = (
+            self.solver_library.get_solver(baseline_action)
+            if self.reward_mode == "terminal" and baseline_action is not None
+            else None
+        )
 
     # ------------------------------------------------------------------ helpers
     def _estimate(self, x: torch.Tensor, timestep: int) -> tuple[torch.Tensor, torch.Tensor | None]:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -42,6 +43,25 @@ class PPOAgent(nn.Module):
 
     def forward(self, state: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return self.network(state)
+
+    def favor_action(self, action: int, probability: float) -> None:
+        """Start from the policy that picks ``action`` with ``probability`` in every state where
+        all the actions are allowed (the rest is shared equally by the others).
+
+        Only the bias of the policy head changes, so it has to be called on a freshly initialized
+        agent: its head weights are ~0 and the policy does not depend on the state yet. Training
+        then starts at a known fixed solver and only has to learn where leaving it pays off.
+        """
+        head = self.network.policy_head
+        if not 0 <= int(action) < head.out_features:
+            raise ValueError(f"Invalid action {action}. Expected 0..{head.out_features - 1}.")
+        others = head.out_features - 1
+        if others == 0 or not 1.0 / head.out_features <= float(probability) < 1.0:
+            raise ValueError("favor_action: probability must be in [1 / number of actions, 1).")
+        logit = math.log(float(probability) * others / (1.0 - float(probability)))
+        with torch.no_grad():
+            head.bias.zero_()
+            head.bias[int(action)] = logit * self.logit_temperature
 
     def _distribution(self, state: torch.Tensor, mask: torch.Tensor) -> tuple[Categorical, torch.Tensor]:
         logits, value = self.network(state)

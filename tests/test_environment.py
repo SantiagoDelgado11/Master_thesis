@@ -290,6 +290,40 @@ def test_masked_actions_have_zero_probability_and_are_never_sampled():
         assert greedy.action != OTODE and math.isfinite(float(greedy.log_prob))
 
 
+def test_favor_action_starts_the_agent_at_a_fixed_solver():
+    env = make_env()
+    agent = make_agent(env)
+    agent.favor_action(FIG, 0.9)
+    state, _ = env.reset(make_sample(), seed=0)
+    with torch.no_grad():
+        dist, _ = agent._distribution(state.unsqueeze(0), torch.ones(1, 5, dtype=torch.bool))
+    assert float(dist.probs[0, FIG]) == pytest.approx(0.9, abs=0.02)
+    assert float(dist.probs[0, FLOWER]) == pytest.approx(0.025, abs=0.01)
+
+    # Its greedy policy is that solver alone: same image as the fixed solver on the same episodes.
+    samples = [make_sample(seed) for seed in (3, 4)]
+    as_agent = evaluate_policy(env, agent_policy(agent), samples)
+    assert all(set(actions) == {FIG} for actions in as_agent["actions"])
+    assert as_agent["psnr"] == pytest.approx(evaluate_fixed_solver(env, FIG, samples)["psnr"], abs=1e-4)
+
+    with pytest.raises(ValueError):
+        agent.favor_action(FIG, 1.0)
+    with pytest.raises(ValueError):
+        agent.favor_action(7, 0.9)
+
+
+def test_set_baseline_changes_the_solver_the_reward_is_measured_against():
+    env = make_env(baseline_action=FLOWER)
+    _, as_flower = run_episode(env, make_sample(), lambda state, mask, k: FIG)
+    env.set_baseline(FIG)
+    _, as_fig = run_episode(env, make_sample(), lambda state, mask, k: FIG)
+    assert as_fig == pytest.approx(0.0, abs=1e-6)  # copying the reference is worth exactly 0
+    assert abs(as_flower) > 1e-4
+    env.set_baseline(None)
+    run_episode(env, make_sample(), lambda state, mask, k: FIG)
+    assert env.baseline_psnr is None
+
+
 def test_evaluate_actions_uses_the_same_masked_distribution_as_sampling():
     env = make_env()
     agent = make_agent(env)

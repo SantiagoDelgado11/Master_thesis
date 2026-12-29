@@ -107,7 +107,8 @@ def train(args) -> None:
     image_shape = (args.input_channels, args.image_size, args.image_size)
 
     state_builder = StateBuilder(action_count=solver_library.action_dim)
-    baseline_action = None if args.baseline_solver == "none" else SOLVER_NAMES.index(args.baseline_solver)
+    # "best" is resolved below, once the fixed solvers have been scored on the validation set.
+    baseline_action = SOLVER_NAMES.index(args.baseline_solver) if args.baseline_solver in SOLVER_NAMES else None
     # Creating the environment checks that the operator has orthonormal rows (check_operator).
     env = FlowSolverEnv(
         solver_library=solver_library,
@@ -164,8 +165,7 @@ def train(args) -> None:
         device=device,
     )
 
-    if args.resume:
-        trainer.resume()
+    resumed = bool(args.resume) and trainer.resume()
 
     # ---------------------------------------------------------------- data
     index_rng = np.random.default_rng(args.seed)
@@ -266,6 +266,23 @@ def train(args) -> None:
     for name, result in baselines.items():
         marker = "  << best fixed" if name == best_fixed else ""
         say(f"  always {name:9s} {result['psnr']:6.2f} dB   SSIM {result['ssim']:.4f}{marker}")
+
+    # The reward reference and the starting policy follow the best fixed solver unless a solver
+    # is named: copying the reference is worth exactly 0, so if the reference is not the best
+    # solver the agent can settle on a policy that loses to it.
+    if args.baseline_solver == "best":
+        env.set_baseline(SOLVER_NAMES.index(best_fixed))
+    reference = best_fixed if args.baseline_solver == "best" else args.baseline_solver
+    say(f"Reward: PSNR gained over always {reference}." if reference != "none" else "Reward: PSNR, no reference.")
+    init_solver = best_fixed if args.init_solver == "best" else args.init_solver
+    if resumed:
+        say("Resumed run: the policy continues from the checkpoint (--init_solver is not applied).")
+    elif init_solver != "none":
+        agent.favor_action(SOLVER_NAMES.index(init_solver), args.init_prob)
+        say(
+            f"Initial policy: {init_solver} with probability {args.init_prob:.2f} at every step "
+            "(the agent starts at that solver and learns where leaving it pays off)."
+        )
     say("")
 
     def evaluator(current_agent: PPOAgent) -> tuple[float, str]:
@@ -391,10 +408,20 @@ def parse_args():
     parser.add_argument(
         "--baseline_solver",
         type=str,
-        default="Flower",
-        choices=SOLVER_NAMES + ["none"],
-        help="Fixed solver whose result is subtracted from the terminal reward",
+        default="best",
+        choices=SOLVER_NAMES + ["best", "none"],
+        help="Fixed solver whose result is subtracted from the terminal reward "
+        "(best: the best fixed solver on the validation set)",
     )
+    parser.add_argument(
+        "--init_solver",
+        type=str,
+        default="best",
+        choices=SOLVER_NAMES + ["best", "none"],
+        help="Solver the initial policy picks with probability --init_prob "
+        "(best: the best fixed solver on validation; none: uniform start)",
+    )
+    parser.add_argument("--init_prob", type=float, default=0.95)
     parser.add_argument("--reward_psnr_weight", type=float, default=1.0)
     parser.add_argument("--reward_ssim_weight", type=float, default=0.0)
 
