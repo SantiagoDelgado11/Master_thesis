@@ -14,6 +14,9 @@ class StateBuilder:
     None of them needs the ground truth, so the same code runs at training and at inference.
     """
 
+    # Component that holds the flow time, 2 t_k - 1 (the agent reads the step index from it).
+    TIME_FEATURE = 9
+
     def __init__(self, action_count: int, eps: float = 1e-8) -> None:
         self.eps = float(eps)
         self.action_count = int(action_count)

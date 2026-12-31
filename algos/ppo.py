@@ -33,6 +33,8 @@ class PPO:
             state_dim=self.state_builder.state_dim,
             action_dim=self.solver_library.action_dim,
             hidden_dim=hidden_dim,
+            flow_steps=self.solver_library.steps,
+            time_feature=StateBuilder.TIME_FEATURE,
         ).to(self.device)
         # Fails if the agent was trained with other solvers or other solver parameters.
         load_agent_checkpoint(self.agent, agent_weights, self.device, self.solver_library)

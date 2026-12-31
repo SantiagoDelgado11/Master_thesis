@@ -51,8 +51,18 @@ def posterior_variance(t: float) -> float:
     return (1.0 - t) ** 2 / (t**2 + (1.0 - t) ** 2)
 
 
-def randn_like(x: Tensor, generator: torch.Generator | None) -> Tensor:
-    """Standard normal with the shape, dtype and device of ``x``, drawn from ``generator``."""
+def randn_like(x: Tensor, generator: torch.Generator | Sequence[torch.Generator] | None) -> Tensor:
+    """Standard normal with the shape, dtype and device of ``x``, drawn from ``generator``.
+
+    ``generator`` may be a list with one generator per image of the batch: image i is then drawn
+    from its own stream, so a batch of episodes sees the noise each episode would see alone.
+    """
+    if isinstance(generator, (list, tuple)):
+        if len(generator) != x.shape[0]:
+            raise ValueError(f"{len(generator)} generators for a batch of {x.shape[0]} images.")
+        return torch.cat(
+            [torch.randn((1, *x.shape[1:]), generator=g, device=x.device, dtype=x.dtype) for g in generator]
+        )
     return torch.randn(x.shape, generator=generator, device=x.device, dtype=x.dtype)
 
 

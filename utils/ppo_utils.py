@@ -67,5 +67,5 @@ def load_agent_checkpoint(
     resolved = resolve_agent_checkpoint(checkpoint_path)
     checkpoint = torch.load(resolved, map_location=device, weights_only=True)
     check_agent_solvers(checkpoint, solver_library, resolved)
-    agent.load_state_dict(checkpoint["agent_state"])
+    agent.load_agent_state(checkpoint["agent_state"])
     return checkpoint

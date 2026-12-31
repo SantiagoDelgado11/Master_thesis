@@ -23,6 +23,15 @@ def ssim_value(x_hat: torch.Tensor, x_true: torch.Tensor) -> float:
     )
 
 
+def batch_metrics(x_hat: torch.Tensor, x_true: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """PSNR (dB) and SSIM of every image of a batch, with the definitions of ``psnr_db`` and ``ssim_value``."""
+    a, b = _to_unit_interval(x_hat), _to_unit_interval(x_true)
+    mse = (a - b).square().flatten(1).mean(dim=1)
+    psnr = 10.0 * torch.log10(1.0 / (mse + 1e-10))
+    ssim = structural_similarity_index_measure(a, b, data_range=1.0, reduction="none")
+    return psnr.cpu(), ssim.reshape(-1).cpu()
+
+
 def quality_potential(
     x_hat: torch.Tensor,
     x_true: torch.Tensor,

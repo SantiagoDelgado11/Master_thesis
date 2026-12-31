@@ -15,9 +15,10 @@ import torch
 
 from agents.agent import PPOAgent
 from environment.flow_env import EpisodeSample, FlowSolverEnv
-from environment.reward import psnr_db
+from environment.reward import batch_metrics, psnr_db, ssim_value
 from environment.state_builder import StateBuilder
-from solvers.literature_solvers import run_steps
+from run_training import read_initial_policy
+from solvers.literature_solvers import randn_like, run_steps
 from solvers.solver_library import (
     DEFAULT_SOLVER_CONFIG,
     SOLVER_LETTERS,
@@ -28,8 +29,26 @@ from solvers.solver_library import (
     tuning_mismatches,
     validate_solver_params,
 )
-from training.evaluation import agent_policy, evaluate_fixed_solver, evaluate_policy, fixed_policy
+from training.evaluation import (
+    EpisodeBatch,
+    agent_policy,
+    compress_actions,
+    episode_seed,
+    evaluate_fixed_solver,
+    evaluate_policy,
+    fixed_policy,
+    parse_schedule,
+)
 from training.reinforce_trainer import PPOTrainer, PPOTrainerConfig
+from training.schedule_search import (
+    Entry,
+    ScheduleBench,
+    coordinate_search,
+    describe,
+    is_clear_gain,
+    paired_gain,
+    two_phase_policies,
+)
 from training.rollout import rollout_episode
 from utils.SPC_model import backward_spc, forward_spc
 
@@ -94,9 +113,15 @@ def make_sample(seed: int = 3) -> EpisodeSample:
     return EpisodeSample(x_true, noise_std=SIGMA_N)
 
 
-def make_agent(env: FlowSolverEnv) -> PPOAgent:
+def make_agent(env: FlowSolverEnv, step_logits: bool = False) -> PPOAgent:
     torch.manual_seed(0)
-    return PPOAgent(state_dim=env.state_builder.state_dim, action_dim=env.solver_library.action_dim, hidden_dim=32)
+    return PPOAgent(
+        state_dim=env.state_builder.state_dim,
+        action_dim=env.solver_library.action_dim,
+        hidden_dim=32,
+        flow_steps=env.max_steps if step_logits else None,
+        time_feature=StateBuilder.TIME_FEATURE if step_logits else None,
+    )
 
 
 def run_episode(env: FlowSolverEnv, sample: EpisodeSample, policy, seed: int = 11):
@@ -420,3 +445,215 @@ def test_fixed_solver_evaluation_matches_the_fixed_action_policy():
     with pytest.raises(ValueError, match="masked"):
         evaluate_policy(env, fixed_policy("O", STEPS), samples)
     assert math.isfinite(evaluate_policy(env, fixed_policy("F>O@0.5", STEPS), samples)["psnr"])
+
+
+# ---------------------------------------------------------------------------- fixed schedules in batches
+MIXED = [PNPFLOW, FLOWER, FIG, OTODE, FLOWCHEF, FLOWER, OTODE, FIG, PNPFLOW, FLOWER]  # OT-ODE only from t0 on
+
+
+def test_parse_schedule_reads_the_three_ways_of_writing_a_policy():
+    assert parse_schedule("G", STEPS) == [FIG] * STEPS
+    assert parse_schedule("F>O@0.5", STEPS) == [FLOWER] * 5 + [OTODE] * 5
+    assert parse_schedule("G6 F3 G1", STEPS) == [FIG] * 6 + [FLOWER] * 3 + [FIG]
+    assert parse_schedule(compress_actions(MIXED), STEPS) == MIXED  # what the logs print can be fed back
+    for wrong in ("G6 F3", "X10", "G>F", "G6 F", ""):
+        with pytest.raises(ValueError):
+            parse_schedule(wrong, STEPS)
+
+
+def test_randn_like_with_one_generator_per_image_gives_each_image_its_own_stream():
+    x = torch.zeros(3, CHANNELS, SIDE, SIDE)
+    together = randn_like(x, [torch.Generator().manual_seed(seed) for seed in (5, 6, 7)])
+    alone = [randn_like(x[:1], torch.Generator().manual_seed(seed)) for seed in (5, 6, 7)]
+    assert torch.equal(together, torch.cat(alone))
+    with pytest.raises(ValueError):
+        randn_like(x, [torch.Generator()])
+
+
+def test_a_batch_of_episodes_gives_the_images_of_the_single_episodes():
+    """Same measurements, x_0 and noise as ``FlowSolverEnv``: only the batching changes."""
+    env = make_env()
+    samples = [make_sample(seed) for seed in (30, 31, 32)]
+    batch = EpisodeBatch(env, samples, seed=2, first_index=4)
+    together = batch.run(MIXED)
+    alone = batch.run_alone(OTODE)
+    psnr, ssim = batch.metrics(together)
+    for i, sample in enumerate(samples):
+        seed = episode_seed(2, 4 + i)
+        x_env, _ = run_episode(env, sample, lambda state, mask, k: MIXED[k], seed=seed)
+        assert torch.allclose(together[i : i + 1], x_env, atol=1e-5)
+        assert float(psnr[i]) == pytest.approx(psnr_db(x_env, sample.x_true), abs=1e-3)
+        assert float(ssim[i]) == pytest.approx(ssim_value(x_env, sample.x_true), abs=1e-4)
+        env.begin_episode(sample, seed=seed)
+        assert torch.allclose(alone[i : i + 1], env.run_fixed(OTODE), atol=1e-5)
+
+    with pytest.raises(ValueError, match="masked"):
+        batch.run([OTODE] * STEPS)
+    with pytest.raises(ValueError):
+        batch.run([FIG] * (STEPS - 1))
+    assert batch_metrics(samples[0].x_true, samples[0].x_true)[0] > 90  # identical images
+
+
+def make_bench(samples=None) -> ScheduleBench:
+    env = make_env()
+    entries = [Entry(solver.letter, solver, action) for action, solver in enumerate(env.solver_library.solvers)]
+    return ScheduleBench(env, samples or [make_sample(seed) for seed in range(40, 46)], entries, batch_size=4)
+
+
+def test_schedule_bench_scores_policies_on_paired_episodes():
+    bench = make_bench()
+    env = bench.batches[0].env
+    samples = [make_sample(seed) for seed in range(40, 46)]
+    # Alone = the numbers run_training.py compares the agent with (two batches of 4 and 2 images).
+    for action in (FIG, OTODE):
+        psnr, _ = bench.alone(action)
+        assert float(psnr.mean()) == pytest.approx(evaluate_fixed_solver(env, action, samples)["psnr"], abs=1e-3)
+    psnr, _ = bench.run(MIXED)
+    in_env = evaluate_policy(env, lambda state, mask, k: MIXED[k], samples)
+    assert float(psnr.mean()) == pytest.approx(in_env["psnr"], abs=1e-3)
+
+    runs = bench.runs
+    bench.run(MIXED)
+    assert bench.runs == runs  # cached
+
+    gain, stderr = paired_gain(psnr, psnr - torch.tensor([0.1, 0.2, 0.1, 0.2, 0.1, 0.2]))
+    assert gain == pytest.approx(0.15, abs=1e-6) and 0.0 < stderr < 0.05
+    assert is_clear_gain(gain, stderr, min_gain=0.005)
+    assert not is_clear_gain(0.004, 0.001, min_gain=0.005)  # too small to count
+    assert not is_clear_gain(0.05, 0.04, min_gain=0.005)  # not clear of the noise
+    assert describe(MIXED, bench.entries) == compress_actions(MIXED)
+
+
+def test_two_phase_policies_and_the_search_respect_the_mask_and_never_get_worse():
+    bench = make_bench()
+    reference, _ = bench.alone(FIG)
+    rows = two_phase_policies(bench, range(5), cuts=[2, 5, 8], reference=reference)
+    assert all(row["schedule"][0] != OTODE for row in rows)  # OT-ODE cannot take the first steps
+    assert not any(row["second"] == OTODE and row["cut"] < OTODE_FIRST_STEP for row in rows)
+    assert {(row["first"], row["second"], row["cut"]) for row in rows} >= {(FIG, OTODE, 5), (FLOWER, FIG, 2)}
+
+    messages = []
+    start = [FLOWCHEF] * STEPS
+    found = coordinate_search(bench, start, [0, 2, 5, 8, STEPS], range(5), min_gain=0.0, log=messages.append)
+    assert OTODE not in found[:OTODE_FIRST_STEP]
+    gain, _ = paired_gain(bench.run(found)[0], bench.run(start)[0])
+    assert gain >= 0.0 and (found == start or (gain > 0.0 and messages))
+    # A threshold nothing can pass leaves the schedule as it was.
+    assert coordinate_search(bench, start, [0, 5, STEPS], range(5), min_gain=1e9) == start
+
+
+# ---------------------------------------------------------------------------- start from a mix of solvers
+def test_favor_schedule_starts_the_agent_at_a_mix_of_solvers():
+    env = make_env()
+    agent = make_agent(env, step_logits=True)
+    schedule = [FIG] * 6 + [FLOWER] * 3 + [PNPFLOW]
+    agent.favor_schedule(schedule, 0.9)
+
+    samples = [make_sample(seed) for seed in (3, 4)]
+    as_agent = evaluate_policy(env, agent_policy(agent), samples)
+    assert all(actions == schedule for actions in as_agent["actions"])
+    as_fixed = evaluate_policy(env, fixed_policy("G6 F3 P1", STEPS), samples)
+    assert as_agent["psnr"] == pytest.approx(as_fixed["psnr"], abs=1e-4)
+
+    # Step 7 is a Flower step: probability 0.9 there, the rest shared by the other four.
+    env.reset(samples[0], seed=0)
+    for action in schedule[:7]:
+        state, mask, _, _, _ = env.step(action)
+    with torch.no_grad():
+        dist, _ = agent._distribution(state.unsqueeze(0), mask.unsqueeze(0))
+    assert float(dist.probs[0, FLOWER]) == pytest.approx(0.9, abs=0.02)
+    assert float(dist.probs[0, FIG]) == pytest.approx(0.025, abs=0.01)
+
+    with pytest.raises(ValueError):
+        agent.favor_schedule(schedule[:-1], 0.9)
+    with pytest.raises(ValueError):
+        make_agent(env).favor_schedule(schedule, 0.9)  # needs the per-step logits
+
+
+def test_agents_saved_before_the_step_logits_load_unchanged():
+    env = make_env()
+    old = make_agent(env)
+    old.favor_action(FIG, 0.9)
+    new = make_agent(env, step_logits=True)
+    new.load_agent_state(old.state_dict())
+    samples = [make_sample(3)]
+    assert evaluate_policy(env, agent_policy(new), samples)["actions"] == [[FIG] * STEPS]
+    assert float(new.step_logits.detach().abs().sum()) == 0.0
+    with pytest.raises(RuntimeError):
+        old.load_agent_state(new.state_dict())  # an agent with step logits needs flow_steps
+
+
+def test_read_initial_policy_checks_the_bank_and_the_mask(tmp_path):
+    library = make_env().solver_library
+    assert read_initial_policy("G6 F3 P1", library) == [FIG] * 6 + [FLOWER] * 3 + [PNPFLOW]
+    with pytest.raises(ValueError, match="masked"):
+        read_initial_policy("O10", library)
+
+    found = tmp_path / "search.json"
+    found.write_text(json.dumps({"solver_bank": library.describe(), "best_policy": "G9 F1"}), encoding="utf-8")
+    assert read_initial_policy(str(found), library) == [FIG] * 9 + [FLOWER]
+    found.write_text(json.dumps({"solver_bank": {"flow_steps": 50}, "best_policy": "G9 F1"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="another bank"):
+        read_initial_policy(str(found), library)
+
+
+# ---------------------------------------------------------------------------- runs are not mixed up
+SETTINGS = {"reward_reference": "FIG", "initial_policy": "FIG", "val_images": 2}
+
+
+def make_run(tmp_path, settings, num_updates=1, step_logits=False) -> PPOTrainer:
+    env = make_env(baseline_action=FIG)
+    config = PPOTrainerConfig(
+        num_updates=num_updates, episodes_per_update=2, minibatch_size=8, eval_every=1, checkpoint_dir=str(tmp_path)
+    )
+    return PPOTrainer(make_agent(env, step_logits), env, config, device="cpu", run_settings=settings)
+
+
+def test_resume_refuses_a_run_with_other_settings(tmp_path):
+    torch.manual_seed(4)
+    make_run(tmp_path, SETTINGS).train(make_sample, progress=False)
+
+    again = make_run(tmp_path, SETTINGS, num_updates=3)
+    assert again.resume() and again.start_update == 2
+    # The reward reference changed: the checkpoint's policy, critic and best score are another run's.
+    with pytest.raises(RuntimeError, match="other settings") as error:
+        make_run(tmp_path, {**SETTINGS, "reward_reference": "Flower"}).resume()
+    assert "reward_reference: checkpoint 'FIG', now 'Flower'" in str(error.value)
+    assert "--resume false" in str(error.value)
+
+
+def test_resume_refuses_a_checkpoint_that_does_not_record_its_settings(tmp_path):
+    torch.manual_seed(4)
+    make_run(tmp_path, None).train(make_sample, progress=False)  # as the trainer wrote them before
+    assert make_run(tmp_path, None).resume()  # nothing to compare: as before
+    with pytest.raises(RuntimeError, match="does not record the settings"):
+        make_run(tmp_path, SETTINGS).resume()
+
+
+def test_the_starting_policy_is_scored_and_saved_before_the_first_update(tmp_path):
+    trainer = make_run(tmp_path, SETTINGS, num_updates=2, step_logits=True)
+    trainer.agent.favor_schedule([FIG] * STEPS, 0.9)
+    start = {key: value.clone() for key, value in trainer.agent.state_dict().items()}
+    scores = iter([30.0, 29.0, 29.5])  # the start is the best of the run
+    torch.manual_seed(5)
+    logs = trainer.train(make_sample, evaluator=lambda agent: next(scores), progress=False)
+    assert len(logs) == 2  # the row of the start is in the file, not among the updates
+
+    best = torch.load(tmp_path / "best_agent.pt", weights_only=True)
+    assert best["update"] == 0 and best["metrics"]["val_score"] == 30.0
+    assert all(torch.equal(best["agent_state"][key], value) for key, value in start.items())
+    assert (tmp_path / "update_00000.pt").exists()
+
+    with open(tmp_path / "training_log.csv", newline="", encoding="utf-8") as handle:
+        lines = handle.read().splitlines()
+    assert len(lines) == 4 and lines[1].startswith("0.0,0.0,") and lines[0].split(",")[6] == "val_score"
+    assert [float(line.split(",")[6]) for line in lines[1:]] == [30.0, 29.0, 29.5]
+
+    # A resumed run does not score the start again and keeps appending to the same log.
+    resumed = make_run(tmp_path, SETTINGS, num_updates=3, step_logits=True)
+    assert resumed.resume()
+    more = iter([28.0])
+    resumed.train(make_sample, evaluator=lambda agent: next(more), progress=False)
+    with open(tmp_path / "training_log.csv", newline="", encoding="utf-8") as handle:
+        assert len(handle.read().splitlines()) == 5
+    assert torch.load(tmp_path / "best_agent.pt", weights_only=True)["update"] == 0

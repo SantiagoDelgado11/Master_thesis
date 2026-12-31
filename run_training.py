@@ -21,12 +21,19 @@ from environment.state_builder import StateBuilder
 from solvers.solver_library import (
     DEFAULT_SOLVER_CONFIG,
     SOLVER_NAMES,
+    SolverLibrary,
     build_solver_library,
     load_solver_config,
     tuning_mismatches,
 )
-from training.evaluation import agent_policy, compress_actions, evaluate_fixed_solver, evaluate_policy
-from training.reinforce_trainer import PPOTrainer, PPOTrainerConfig
+from training.evaluation import (
+    agent_policy,
+    compress_actions,
+    evaluate_fixed_solver,
+    evaluate_policy,
+    parse_schedule,
+)
+from training.reinforce_trainer import PPOTrainer, PPOTrainerConfig, check_run_settings
 from utils.datasets import add_dataset_arguments, load_split, validation_start
 from utils.flow_matching import load_velocity_model
 from utils.ppo_utils import (
@@ -76,6 +83,24 @@ def build_backbone(args, device: torch.device) -> torch.nn.Module:
     return freeze_module(model)
 
 
+def read_initial_policy(spec: str, library: SolverLibrary) -> list[int]:
+    """--init_policy: a schedule such as 'G45 F4 G1', or the JSON written by search_schedules.py."""
+    if spec.lower().endswith(".json"):
+        found = json.loads(Path(spec).read_text(encoding="utf-8"))
+        if found.get("solver_bank") != library.describe():
+            raise ValueError(
+                f"{spec} was searched with another bank of solvers (other parameters or flow steps): "
+                "run search_schedules.py again for this one."
+            )
+        spec = found["best_policy"]
+    schedule = parse_schedule(spec, library.steps)
+    for k, action in enumerate(schedule):
+        solver = library.get_solver(action)
+        if not solver.available(solver.time(k)):
+            raise ValueError(f"--init_policy asks for {solver.name} at step {k}, where it is masked.")
+    return schedule
+
+
 def train(args) -> None:
     set_seed(args.seed)
 
@@ -87,6 +112,27 @@ def train(args) -> None:
 
     use_cuda = torch.cuda.is_available() and str(args.device).startswith("cuda")
     device = torch.device(f"cuda:{args.gpu_id}" if use_cuda else "cpu")
+    if args.val_start_idx is None:
+        args.val_start_idx = validation_start(args.dataset)
+
+    # A checkpoint only makes sense for the run it comes from. These settings are stored in it and
+    # a run with other settings is not resumed: its policy, its critic and its best score belong
+    # to another problem. The reward reference and the starting policy are added below, once the
+    # fixed solvers are scored; what is already known is checked now, before anything slow runs.
+    run_settings = {
+        **{
+            key: getattr(args, key)
+            for key in (
+                "dataset", "image_size", "sampling_ratio", "hadamard_ordering", "measurement_noise_std",
+                "reward_mode", "reward_psnr_weight", "reward_ssim_weight", "init_prob",
+                "val_start_idx", "val_images", "val_seeds",
+            )
+        },
+        "weights": Path(args.weights).as_posix(),
+    }
+    latest = checkpoint_dir / "latest.pt"
+    if args.resume and latest.exists():
+        check_run_settings(torch.load(latest, map_location="cpu", weights_only=False), run_settings, latest)
 
     model = build_backbone(args=args, device=device)
 
@@ -95,8 +141,6 @@ def train(args) -> None:
 
     train_dataset = load_split(args.dataset, args.data_dir, "train", args.image_size)
     val_dataset = load_split(args.dataset, args.data_dir, "val", args.image_size)
-    if args.val_start_idx is None:
-        args.val_start_idx = validation_start(args.dataset)
 
     # The operator does not change between episodes: build it once.
     operator = build_spc_operator(args.image_size, args.sampling_ratio, ordering=args.hadamard_ordering).to(device)
@@ -138,34 +182,9 @@ def train(args) -> None:
         entropy_coef=args.entropy_coef,
         logit_temperature=args.logit_temperature,
         hidden_dim=args.policy_hidden_dim,
+        flow_steps=solver_library.steps,
+        time_feature=StateBuilder.TIME_FEATURE,
     ).to(device)
-
-    trainer = PPOTrainer(
-        agent=agent,
-        env=env,
-        config=PPOTrainerConfig(
-            num_updates=args.num_updates,
-            episodes_per_update=args.episodes_per_update,
-            minibatch_size=args.minibatch_size,
-            eval_every=args.eval_every,
-            gamma=args.gamma,
-            gae_lambda=args.gae_lambda,
-            learning_rate=args.learning_rate,
-            weight_decay=args.weight_decay,
-            grad_clip_norm=args.grad_clip_norm,
-            checkpoint_dir=args.checkpoint_dir,
-            checkpoint_every=args.checkpoint_every,
-            returns_norm_momentum=args.returns_norm_momentum,
-            huber_beta=args.huber_beta,
-            ppo_clip_eps=args.ppo_clip_eps,
-            ppo_update_epochs=args.ppo_update_epochs,
-            ppo_value_clip_eps=args.ppo_value_clip_eps,
-            target_kl=args.target_kl,
-        ),
-        device=device,
-    )
-
-    resumed = bool(args.resume) and trainer.resume()
 
     # ---------------------------------------------------------------- data
     index_rng = np.random.default_rng(args.seed)
@@ -275,8 +294,54 @@ def train(args) -> None:
     reference = best_fixed if args.baseline_solver == "best" else args.baseline_solver
     say(f"Reward: PSNR gained over always {reference}." if reference != "none" else "Reward: PSNR, no reference.")
     init_solver = best_fixed if args.init_solver == "best" else args.init_solver
+    initial_schedule = read_initial_policy(args.init_policy, solver_library) if args.init_policy else None
+    initial_policy = compress_actions(initial_schedule) if initial_schedule is not None else init_solver
+
+    run_settings.update({"reward_reference": reference, "initial_policy": initial_policy})
+    trainer = PPOTrainer(
+        agent=agent,
+        env=env,
+        config=PPOTrainerConfig(
+            num_updates=args.num_updates,
+            episodes_per_update=args.episodes_per_update,
+            minibatch_size=args.minibatch_size,
+            eval_every=args.eval_every,
+            gamma=args.gamma,
+            gae_lambda=args.gae_lambda,
+            learning_rate=args.learning_rate,
+            weight_decay=args.weight_decay,
+            grad_clip_norm=args.grad_clip_norm,
+            checkpoint_dir=args.checkpoint_dir,
+            checkpoint_every=args.checkpoint_every,
+            returns_norm_momentum=args.returns_norm_momentum,
+            huber_beta=args.huber_beta,
+            ppo_clip_eps=args.ppo_clip_eps,
+            ppo_update_epochs=args.ppo_update_epochs,
+            ppo_value_clip_eps=args.ppo_value_clip_eps,
+            target_kl=args.target_kl,
+        ),
+        device=device,
+        run_settings=run_settings,
+    )
+
+    resumed = bool(args.resume) and trainer.resume()
+    if resumed and trainer.start_update > args.num_updates:
+        say(
+            f"This run already finished its {args.num_updates} updates: nothing to train. Pass a larger "
+            "--num_updates to continue it, or --resume false to train again from the start (the "
+            "checkpoints and the log of this folder are overwritten)."
+        )
+        if wandb_run is not None:
+            wandb_run.finish()
+        return
     if resumed:
-        say("Resumed run: the policy continues from the checkpoint (--init_solver is not applied).")
+        say("Resumed run: the policy continues from the checkpoint of this same run.")
+    elif initial_schedule is not None:
+        agent.favor_schedule(initial_schedule, args.init_prob)
+        say(
+            f"Initial policy: the schedule {initial_policy} with probability {args.init_prob:.2f} at every "
+            "step (the agent starts at that mix of solvers and learns where leaving it pays off)."
+        )
     elif init_solver != "none":
         agent.favor_action(SOLVER_NAMES.index(init_solver), args.init_prob)
         say(
@@ -373,7 +438,11 @@ def parse_args():
         help="tqdm progress bars (auto: only when running in a terminal)",
     )
     parser.add_argument(
-        "--resume", type=str2bool, default=True, help="Continue from <checkpoint_dir>/latest.pt if it exists"
+        "--resume",
+        type=str2bool,
+        default=True,
+        help="Continue from <checkpoint_dir>/latest.pt if it exists (refused if that run had other "
+        "settings); false: start a new run in the folder",
     )
 
     # ---- validation (decides best_agent.pt) ----
@@ -420,6 +489,13 @@ def parse_args():
         choices=SOLVER_NAMES + ["best", "none"],
         help="Solver the initial policy picks with probability --init_prob "
         "(best: the best fixed solver on validation; none: uniform start)",
+    )
+    parser.add_argument(
+        "--init_policy",
+        type=str,
+        default=None,
+        help="Start from a mix of solvers instead of one: a schedule such as 'G45 F4 G1' or the JSON "
+        "written by search_schedules.py (overrides --init_solver)",
     )
     parser.add_argument("--init_prob", type=float, default=0.95)
     parser.add_argument("--reward_psnr_weight", type=float, default=1.0)

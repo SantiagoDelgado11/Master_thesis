@@ -21,6 +21,31 @@ from training.rollout import rollout_episode
 from utils.ppo_utils import DEFAULT_PPO_CHECKPOINT_DIR
 
 
+def check_run_settings(payload: dict, settings: dict | None, path: str | Path) -> None:
+    """Refuse to continue the run of checkpoint ``payload`` if it was started with settings other
+    than ``settings`` (only the keys of ``settings`` are compared). ``settings=None`` checks nothing.
+    """
+    if settings is None:
+        return
+    how = (
+        "Pass --resume false to start a new run in this folder (its checkpoints and its log are "
+        "overwritten), or repeat the settings of the checkpoint to continue that run."
+    )
+    saved = payload.get("run_settings")
+    if saved is None:
+        raise RuntimeError(
+            f"{path} does not record the settings of its run (it was written by an earlier version of "
+            f"the trainer), so it cannot be checked against the current ones. {how}"
+        )
+    differences = [
+        f"  {key}: checkpoint {saved.get(key)!r}, now {value!r}"
+        for key, value in settings.items()
+        if saved.get(key) != value
+    ]
+    if differences:
+        raise RuntimeError(f"{path} belongs to a run with other settings:\n" + "\n".join(differences) + f"\n{how}")
+
+
 @dataclass
 class PPOTrainerConfig:
     """Configuration for PPO actor-critic training."""
@@ -60,12 +85,17 @@ class PPOTrainer:
         env: FlowSolverEnv,
         config: PPOTrainerConfig,
         device: str | torch.device,
+        run_settings: dict | None = None,
     ) -> None:
         self.agent = agent
         self.env = env
         self.config = config
         self.device = torch.device(device)
         self.solver_names = list(env.solver_library.solver_names)
+        # What the run is about (problem, reward reference, starting policy, validation set), in
+        # plain types. It is stored in every checkpoint and ``resume`` refuses to continue a run
+        # whose settings differ: its policy, critic and best score belong to another problem.
+        self.run_settings = dict(run_settings) if run_settings is not None else None
 
         self.optimizer = optim.Adam(
             self.agent.parameters(),
@@ -77,6 +107,7 @@ class PPOTrainer:
         self._return_stats_initialized = False
         self._best_score = float("-inf")
         self._start_update = 1
+        self._resumed = False
         self._logged_rows = 0
         Path(config.checkpoint_dir).mkdir(parents=True, exist_ok=True)
 
@@ -87,6 +118,7 @@ class PPOTrainer:
             "agent_state": self.agent.state_dict(),
             # Name and parameters of every solver: the actions only mean something with this bank.
             "solver_bank": self.env.solver_library.describe(),
+            "run_settings": self.run_settings,
             "optimizer_state": self.optimizer.state_dict(),
             "config": self.config.__dict__,
             "metrics": update_log,
@@ -114,20 +146,35 @@ class PPOTrainer:
                 "Use a new --checkpoint_dir or pass --resume false."
             )
         check_agent_solvers(payload, self.env.solver_library, path)
-        self.agent.load_state_dict(payload["agent_state"])
+        check_run_settings(payload, self.run_settings, path)
+        self.agent.load_agent_state(payload["agent_state"])
         self.optimizer.load_state_dict(payload["optimizer_state"])
         self._best_score = float(payload.get("best_score", float("-inf")))
         self._running_return_mean = float(payload.get("running_return_mean", 0.0))
         self._running_return_var = float(payload.get("running_return_var", 1.0))
         self._return_stats_initialized = bool(payload.get("return_stats_initialized", False))
         self._start_update = int(payload["update"]) + 1
+        self._resumed = True
         print(f"Resumed PPO training from {path} (next update: {self._start_update})")
+        current = vars(self.config)
+        changed = [
+            f"{key} {old!r} -> {current[key]!r}"
+            for key, old in payload.get("config", {}).items()
+            if key in current and key not in ("num_updates", "checkpoint_dir") and current[key] != old
+        ]
+        if changed:
+            print("PPO settings changed since that checkpoint: " + ", ".join(changed))
         return True
+
+    @property
+    def start_update(self) -> int:
+        """First update ``train`` will run (1 for a new run)."""
+        return self._start_update
 
     def _append_log(self, update_log: dict[str, float]) -> None:
         """Append one row per update to training_log.csv so metrics survive an interruption."""
         log_path = Path(self.config.checkpoint_dir) / "training_log.csv"
-        fresh = self._start_update == 1 and self._logged_rows == 0
+        fresh = not self._resumed and self._logged_rows == 0
         write_header = fresh or not log_path.exists()
         with open(log_path, "w" if fresh else "a", newline="", encoding="utf-8") as handle:
             writer = csv.DictWriter(handle, fieldnames=list(update_log))
@@ -135,6 +182,16 @@ class PPOTrainer:
                 writer.writeheader()
             writer.writerow(update_log)
         self._logged_rows += 1
+
+    def _log_row(self, update: int, **values: float) -> dict[str, float]:
+        """One row of training_log.csv: every column, NaN where ``values`` gives nothing."""
+        columns = [
+            "return", "psnr", "psnr_gain", "ssim", "val_score", "loss_policy", "loss_value", "entropy",
+            "approx_kl", "grad_norm", "running_return_mean", "running_return_std",
+        ] + [f"frac_{name}" for name in self.solver_names]
+        row = {"update": float(update), "episodes": float(update * self.config.episodes_per_update)}
+        row.update({column: float(values.get(column, float("nan"))) for column in columns})
+        return row
 
     def _save_checkpoint(self, update: int, update_log: dict[str, float], is_best: bool) -> str | None:
         """Save latest / periodic / best checkpoints. Returns the name of the periodic snapshot, if any."""
@@ -265,10 +322,27 @@ class PPOTrainer:
         mean = lambda values: float(sum(values) / max(len(values), 1))  # noqa: E731
         names = self.solver_names
 
+        def validate() -> tuple[float, str]:
+            self.agent.eval()
+            result = evaluator(self.agent)
+            self.agent.train()
+            score, description = result if isinstance(result, tuple) else (result, "")
+            return float(score), description
+
         self.agent.train()
         logs: list[dict[str, float]] = []
-        best_update = 0
+        best_update: int | None = None
         last_val = float("nan")
+
+        if evaluator is not None and not self._resumed and self._start_update <= self.config.num_updates:
+            # The starting policy is scored and saved before the first update: whatever training
+            # does afterwards, best_agent.pt is never worse than it on the validation set.
+            last_val, description = validate()
+            self._best_score, best_update = last_val, 0
+            start_log = self._log_row(0, val_score=last_val)
+            self._append_log(start_log)
+            self._save_checkpoint(0, start_log, is_best=True)
+            say(f"[start] val {last_val:.2f} dB  << starting policy" + (f" | {description}" if description else ""))
 
         bar = tqdm(
             total=self.config.num_updates,
@@ -340,23 +414,23 @@ class PPOTrainer:
                     break
 
             action_fraction = torch.bincount(actions, minlength=len(names)).float() / n
-            update_log = {
-                "update": float(update),
-                "episodes": float(update * self.config.episodes_per_update),
-                "return": mean(batch["episode_returns"]),
-                "psnr": mean(batch["final_psnr"]),
-                "psnr_gain": mean(batch["psnr_gain"]),
-                "ssim": mean(batch["final_ssim"]),
-                "val_score": float("nan"),
-                "loss_policy": float(policy_loss.item()),
-                "loss_value": float(value_loss.item()),
-                "entropy": float(entropy_bonus.item()),
-                "approx_kl": approx_kl,
-                "grad_norm": grad_norm_value,
-                "running_return_mean": float(self._running_return_mean),
-                "running_return_std": float(self._running_return_var**0.5),
-                **{f"frac_{name}": float(action_fraction[i]) for i, name in enumerate(names)},
-            }
+            update_log = self._log_row(
+                update,
+                **{
+                    "return": mean(batch["episode_returns"]),
+                    "psnr": mean(batch["final_psnr"]),
+                    "psnr_gain": mean(batch["psnr_gain"]),
+                    "ssim": mean(batch["final_ssim"]),
+                    "loss_policy": float(policy_loss.item()),
+                    "loss_value": float(value_loss.item()),
+                    "entropy": float(entropy_bonus.item()),
+                    "approx_kl": approx_kl,
+                    "grad_norm": grad_norm_value,
+                    "running_return_mean": float(self._running_return_mean),
+                    "running_return_std": float(self._running_return_var**0.5),
+                    **{f"frac_{name}": float(action_fraction[i]) for i, name in enumerate(names)},
+                },
+            )
             fractions = " ".join(f"{name} {float(action_fraction[i]):.2f}" for i, name in enumerate(names))
             gain = update_log["psnr_gain"]
             gain_text = f"gain {gain:+.2f} dB" if not math.isnan(gain) else f"return {update_log['return']:+.3f}"
@@ -368,11 +442,7 @@ class PPOTrainer:
             description = ""
             last_update = update == self.config.num_updates
             if evaluator is not None and (update % self.config.eval_every == 0 or last_update):
-                self.agent.eval()
-                result = evaluator(self.agent)
-                self.agent.train()
-                score, description = result if isinstance(result, tuple) else (result, "")
-                score = float(score)
+                score, description = validate()
                 update_log["val_score"] = last_val = score
                 validated = True
                 is_best = score > self._best_score
@@ -403,6 +473,7 @@ class PPOTrainer:
             bar.set_postfix_str(f"{gain_text}, {val_text}, {fractions}, entropy {update_log['entropy']:.2f}")
 
         bar.close()
-        if best_update:
-            say(f"Best agent: update {best_update} ({self._best_score:.2f}) -> best_agent.pt")
+        if best_update is not None:
+            which = f"update {best_update}" if best_update else "the starting policy"
+            say(f"Best agent: {which} ({self._best_score:.2f}) -> best_agent.pt")
         return logs

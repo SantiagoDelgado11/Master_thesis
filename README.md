@@ -177,6 +177,18 @@ La variante `dense`, $r_k = \Phi(\hat{\mathbf{x}}_1^{(k+1)}) - \Phi(\hat{\mathbf
 retorno, pero con un crítico que hace *bootstrapping* premia lo que mejora la estimación inmediata (re-ruido
 parcial) sobre lo que da la mejor imagen final; se conserva solo para ablaciones.
 
+**Política.** Los logits son la salida de un MLP sobre el estado más un logit aprendible por paso y
+acción, $b \in \mathbb{R}^{N \times 5}$ (`PPOAgent.step_logits`):
+
+```math
+\pi_\phi(a \mid \mathbf{s}_k) \propto \exp\left(f_\phi(\mathbf{s}_k)_a + b_{k,a}\right)
+```
+
+El término por paso deja preferir un solver en un paso exacto sin que la red tenga que tallarlo sobre la
+componente de tiempo, y permite partir de una mezcla fija de solvers: `--init_policy "G45 F4 G1"` (o el
+`search.json` de `search_schedules.py`) fija $b$ para que la política inicial siga esa mezcla con probabilidad
+`--init_prob`. Los agentes guardados antes de que existiera $b$ se cargan con $b = 0$ (misma política).
+
 **Optimización** con PPO-clip y GAE ($\gamma = 1$, $\lambda = 1$ por defecto), sobre lotes de
 `--episodes_per_update` episodios completos:
 
@@ -193,11 +205,23 @@ parcial) sobre lo que da la mejor imagen final; se conserva solo para ablaciones
 `best_agent.pt` se elige por el PSNR de la política determinista en un conjunto fijo de validación
 (imágenes del *split* de prueba de CIFAR-10 a partir del índice 9000; los resultados de prueba deben usar
 índices menores), que `run_training.py` compara contra los cinco solvers fijos
-(`fixed_policy_baselines.json`).
+(`fixed_policy_baselines.json`). La política inicial se valida y se guarda antes de la primera
+actualización (fila `update = 0` de `training_log.csv`): `best_agent.pt` nunca es peor que el punto de
+partida en validación.
 
 Los checkpoints del agente guardan el nombre y los parámetros de cada solver (`solver_bank`). El código se
 niega a reanudar o a usar en inferencia un agente entrenado con otro banco; los checkpoints del banco
-anterior de tres acciones no son compatibles.
+anterior de tres acciones no son compatibles. También guardan la configuración de la corrida (problema,
+referencia de la recompensa, política inicial y conjunto de validación): `--resume` (activo por defecto)
+solo continúa una corrida con esa misma configuración; si no coincide, se detiene y lista las diferencias,
+porque la política, el crítico y la mejor nota del checkpoint serían de otro problema. `--resume false`
+empieza una corrida nueva en la carpeta.
+
+**¿Hay algo por encima del mejor solver?** El agente solo puede superar al mejor solver fijo si alguna
+secuencia de solvers lo hace. `search_schedules.py` lo mide sin agente: cada solver solo, todas las
+políticas de dos fases y una búsqueda por segmentos del flujo, siempre sobre episodios pareados (mismas
+mediciones, mismo $\mathbf{x}_0$ y mismo ruido), y comprueba el resultado en imágenes que la búsqueda no
+vio. Si ninguna mezcla gana, el techo del agente con este banco es empatar con el mejor solver.
 
 ## 6. Mapeo de módulos
 
@@ -215,7 +239,8 @@ anterior de tres acciones no son compatibles.
 Reformulados respecto a la versión de difusión: `environment/flow_env.py`, `environment/state_builder.py`,
 `environment/reward.py` y `training/reinforce_trainer.py` (sección 5); `utils/SPC_model.py` y
 `utils/hadamard.py` (orden de filas, sección 1). Nuevos: `training/evaluation.py`,
-`evaluate_fixed_policies.py`, `tune_solvers.py`, `docs/solvers_matematica.md` y `tests/`.
+`training/schedule_search.py`, `evaluate_fixed_policies.py`, `search_schedules.py`, `tune_solvers.py`,
+`docs/solvers_matematica.md` y `tests/`.
 
 ## 7. Uso
 
@@ -230,10 +255,14 @@ python train_flow.py --fm_method otcfm --epochs 1000 --batch_size 64
 #    (repetir si cambia v_theta, N, gamma o sigma_n)
 python tune_solvers.py --weights weights/<run>/checkpoints/latest.pth.tar --write_config
 
-# 3. Medir políticas fijas con varias semillas (P, F, O, G, C o mezclas "F>O@0.5")
+# 3. Medir políticas fijas con varias semillas (P, F, O, G, C o mezclas "F>O@0.5", "G45 F4 G1")
 python evaluate_fixed_policies.py --weights weights/<run>/checkpoints/latest.pth.tar
 
-# 4. Entrenar el agente PPO (carpeta nueva: weights/ppo_literature_solvers)
+# 3b. Buscar una mezcla fija de solvers que supere al mejor solver solo (results/schedule_search/search.json)
+python search_schedules.py --weights weights/<run>/checkpoints/latest.pth.tar
+
+# 4. Entrenar el agente PPO (weights/ppo_literature_solvers). Parte del mejor solver fijo; con
+#    --init_policy results/schedule_search/search.json parte de la mezcla encontrada en 3b
 python run_training.py --weights weights/<run>/checkpoints/latest.pth.tar
 
 # 5. Reconstruir una imagen / evaluar tasas de compresión

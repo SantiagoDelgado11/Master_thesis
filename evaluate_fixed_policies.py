@@ -9,7 +9,8 @@ much the result moves with the random seed. Solver parameters are read from conf
 Policy syntax: P = PnPFlow, F = Flower, O = OTODE, G = FIG, C = FlowChef. A single letter is that
 solver alone, as published (OT-ODE then starts at t0 from t0 A^T y + (1 - t0) x_0). "A>B@p" applies
 A during the first fraction p of the steps and B afterwards, inside the agent's environment; it
-fails if it asks for a masked action (OT-ODE before t0).
+fails if it asks for a masked action (OT-ODE before t0). "G45 F4 G1" gives the number of steps of
+each run, as the logs print the policy of the agent. search_schedules.py looks for good mixes.
 
 By default the images are validation images (CIFAR-10: test split from index 9000, pass
 --start_idx below it for test numbers; other datasets: their validation split).

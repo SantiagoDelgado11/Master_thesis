@@ -266,7 +266,11 @@ def main(opt) -> None:
         baseline_action=None,
     )
     agent = PPOAgent(
-        state_dim=state_builder.state_dim, action_dim=library.action_dim, hidden_dim=opt.policy_hidden_dim
+        state_dim=state_builder.state_dim,
+        action_dim=library.action_dim,
+        hidden_dim=opt.policy_hidden_dim,
+        flow_steps=library.steps,
+        time_feature=StateBuilder.TIME_FEATURE,
     ).to(device)
     agent_path = resolve_agent_checkpoint(opt.agent_weights)
     # Fails if the agent was trained with other solvers or other solver parameters.
@@ -291,11 +295,14 @@ def main(opt) -> None:
     methods = list(rows[0]["images"])
     print(f"\n{len(rows)} images of the {opt.split} split, agent: {agent_path}")
     print(f"  {'A^T y':10s} PSNR {mean(row['back_projection_psnr'] for row in rows):6.2f} dB")
+    # An image counts for every method that reaches its best PSNR, to the 4 decimals of metrics.csv:
+    # an agent that reproduces a fixed solver ties with it instead of losing every image to it.
+    top = [max(round(row["psnr"][m], 4) for m in methods) for row in rows]
     for method in methods:
-        wins = sum(max(methods, key=lambda m: row["psnr"][m]) == method for row in rows)
+        wins = sum(round(row["psnr"][method], 4) == best for row, best in zip(rows, top))
         print(
             f"  {method:10s} PSNR {mean(row['psnr'][method] for row in rows):6.2f} dB | "
-            f"SSIM {mean(row['ssim'][method] for row in rows):.4f} | best on {wins}/{len(rows)} images"
+            f"SSIM {mean(row['ssim'][method] for row in rows):.4f} | best or tied on {wins}/{len(rows)} images"
         )
     print("\nPolicy of the agent (letter = solver, number = consecutive steps):")
     for label, row in zip(labels, rows):
